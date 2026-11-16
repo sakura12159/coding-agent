@@ -1,12 +1,14 @@
 import z from 'zod';
-import { dirname, resolve } from 'node:path';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tool, type StructuredToolInterface } from '@langchain/core/tools';
 import { glob } from 'glob';
 import { execSync } from 'node:child_process';
 
 process.loadEnvFile('../.env');
 const WEB_API_KEY = process.env.TAVILY_API_KEY;
+
+const IS_WIN = process.platform === 'win32';
 
 const LIST_FILES_NUM = 100;
 const GREP_SEARCH_NUM = 100;
@@ -39,7 +41,7 @@ const readFile = tool(
             return res;
         } catch (e: any) {
             return `Error: reading file ${input.filePath} failed for ${e.message}.`;
-        };
+        }
     },
     {
         name: 'read_file',
@@ -66,7 +68,7 @@ const editFile = tool(
             return `Successfully edited ${input.filePath}`;
         } catch (e: any) {
             return `Error: editing file ${input.filePath} failed for ${e.message}.`;
-        };
+        }
     }, 
     {
         name: 'edit_file',
@@ -90,7 +92,7 @@ const writeFile = tool(
             return `Successfully wrote file ${input.filePath}`;
         } catch (e: any) {
             return `Error: writing file ${input.filePath} failed for ${e.message}.`;
-        };
+        }
     },
     {
         name: 'write_file',
@@ -136,26 +138,67 @@ const listFiles = tool(
 
 const grepSearch = tool(
     (input: { pattern: string, path?: string, include?: string }): string => {
-        try {
-            const args = ['--color=never', '--line-number', '-r'];  // 禁用颜色，启用行号
-            if (input.include !== undefined) args.push(`--include=${input.include}`);
-            args.push(input.pattern);
-            args.push(input.path ?? '.');
+        if (!IS_WIN) {  // linux/macOS or windows with git
+            try {
+                const args = ['--color=never', '--line-number', '-r'];  // 禁用颜色，启用行号
+                if (input.include !== undefined) args.push(`--include=${input.include}`);
+                args.push(input.pattern);
+                args.push(input.path ?? '.');
 
-            const res = execSync(
-                `grep ${args.join(' ')}`,
-                {
-                    encoding: 'utf-8',
-                    maxBuffer: GREP_SEARCH_BUFFER,
-                    timeout: GREP_SEARCH_TIMEOUT_MS
+                const res = execSync(
+                    `grep ${args.join(' ')}`,
+                    {
+                        encoding: 'utf-8',
+                        maxBuffer: GREP_SEARCH_BUFFER,
+                        timeout: GREP_SEARCH_TIMEOUT_MS
+                    }
+                );
+                const matches = res.split('\n').filter(Boolean);
+                return matches.slice(0, GREP_SEARCH_NUM).join('\n') + 
+                    (matches.length > GREP_SEARCH_NUM ? `\n... and ${matches.length - GREP_SEARCH_NUM} more matches.` : '');
+            } catch (e: any) {
+                if (e.status === 1) return 'No matched found.';
+                return `Error: grep search with pattern ${input.pattern} failed for ${e.message}.`;
+            }
+        } else {  // windows
+            let patternRe: RegExp;
+            try {
+                patternRe = new RegExp(input.pattern);
+            } catch (e: any) {
+                return `Error: grep search with invalid regex pattern failed for ${e.message}.`;
+            }
+
+            const includeRe = input.include ? new RegExp(input.include.replace(/\*/g, '.*').replace(/\?/g, '.')) : null;
+            const matches: string[] = [];
+            
+            function read(directory: string): void {
+                let entries: string[];
+                try { entries = readdirSync(directory); } catch { return; }
+                for (const entry of entries) {
+                    if (entry.startsWith('.') || entry === 'node_modules') continue;
+                    const fullDir = join(directory, entry);
+
+                    let st;
+                    try { st = statSync(fullDir); } catch { continue; }
+                    if (st.isDirectory()) { read(fullDir); continue; } // 递归子路径
+                    if (includeRe && !includeRe.test(entry)) continue;
+
+                    // 读取文件内容
+                    try {
+                        const lines = readFileSync(fullDir, 'utf-8').split('\n');
+                        for (const [i, line] of lines.entries()) {
+                            if (patternRe.test(line)) matches.push(`${fullDir}:${i + 1}:${lines[i]}`);
+                        }
+                    } catch {}
                 }
-            );
-            const lines = res.split('\n').filter(Boolean);
-            return lines.slice(0, GREP_SEARCH_NUM).join('\n') + 
-                (lines.length > GREP_SEARCH_NUM ? `\n... and ${lines.length - GREP_SEARCH_NUM} more matches.` : '');
-        } catch (e: any) {
-            return `Error: grep search with pattern ${input.pattern} failed for ${e.message}.`;
-        };
+            }
+
+            read(input.path || '.');
+
+            if (matches.length === 0) return 'No matched found.';
+            return matches.slice(0, GREP_SEARCH_NUM).join('\n') + 
+                (matches.length > GREP_SEARCH_NUM ? `\n... and ${matches.length - GREP_SEARCH_NUM} more matches.` : '');
+        }
     },
     {
         name: 'grep_search',
@@ -179,7 +222,8 @@ const runShell = tool(
                     encoding: 'utf-8',
                     maxBuffer: RUN_SHELL_BUFFER,
                     timeout: input.timeout ?? RUN_SHELL_TIMEOUT_MS,
-                    stdio: ['pipe', 'pipe', 'pipe']
+                    stdio: ['pipe', 'pipe', 'pipe'],
+                    shell: IS_WIN ? 'powershell.exe' : '/bin/sh'
                 }
             )
             return `Successfully ran shell command with ${res || 'no output'}.`;
@@ -187,7 +231,7 @@ const runShell = tool(
             const stderr = e.stderr ? `\nStderr: ${e.stderr}.` : '';
             const stdout = e.stdout ? `\nStdout: ${e.stdout}.` : '';
             return `Error: run shell failed (exit code ${e.status})${stdout}${stderr}`
-        };
+        }
     },
     {
         name: 'run_shell',
@@ -235,7 +279,7 @@ const webSearch = tool(
             return JSON.stringify(res);
         } catch (e: any) {
             return `Error: web search failed for ${e.message}.`;
-        };
+        }
     },
     {
         name: 'web_search',
@@ -283,7 +327,7 @@ const webFetch = tool(
             return JSON.stringify(res);
         } catch (e: any) {
             return `Error: web fetch failed for ${e.message}`;
-        };
+        }
     },
     {
         name: 'web_fetch',
