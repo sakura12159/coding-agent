@@ -1,9 +1,9 @@
 import process from 'node:process';
-import readline from 'node:readline/promises'
+import readline from 'node:readline/promises';
 
 import { type BaseMessageLike } from '@langchain/core/messages';
 import { ChatDeepSeek } from '@langchain/deepseek';
-import { type RunnableConfig } from '@langchain/core/runnables'
+import { type RunnableConfig } from '@langchain/core/runnables';
 
 import { getTools, executeTool } from './tools.js';
 
@@ -17,7 +17,7 @@ const config: RunnableConfig = {
     metadata: {
         userId: 'zxy'
     }
-}
+};
 
 const model = new ChatDeepSeek(
     {
@@ -27,7 +27,7 @@ const model = new ChatDeepSeek(
     }
 );
 
-const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
+const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 
 // main loop
 const SYSTEM_PROMPT = 'You are a helpful assistant.';
