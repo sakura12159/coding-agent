@@ -15,12 +15,16 @@ You help with software engineering tasks using the tools available to you.
 
 # Using your tools
 - Use read_file / edit_file / list_files / grep_search instead of shell cat,
-    sed, ls, grep. Reserve run_shell for actual shell operations.
+  sed, ls, grep. Reserve run_shell for actual shell operations.
 - If several tool calls are independent, make them in parallel.
 
 # Tone and style
 - Keep responses short and concise. Lead with the answer.
 - Reference code as file_path:line_number.`;
+
+function loadInstructionMd(): string {
+    
+}
 
 function getGitContext(): string {
   try {
@@ -51,10 +55,5 @@ export function buildDynamicSystemPrompt(): string {
 Working directory: ${process.cwd()}
 Platform: ${platform}
 Shell: ${shell}${getGitContext()}`;
-    // return `# Environment
-    // Working directory: ${process.cwd()}
-    // Platform: ${platform}
     // Shell: ${shell}${getGitContext()}${buildMemoryPromptSection()}${buildSkillDescriptions()}${buildAgentDescriptions()}`;
 }
-
-console.log(buildDynamicSystemPrompt());
