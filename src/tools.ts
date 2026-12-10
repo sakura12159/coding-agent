@@ -19,15 +19,15 @@ const RUN_SHELL_TIMEOUT_MS = 30000;
 const MAX_TOOL_RESULT_CHARS = 50000;
 
 interface SearchResult {
-    title: string,
-    url: string,
-    content: string,
-    publishedDate: string
+    title: string;
+    url: string;
+    content: string;
+    publishedDate: string;
 }
 
 interface FetchResult {
-    url: string
-    content: string
+    url: string;
+    content: string;
 }
 
 const readFile = tool(

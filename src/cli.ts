@@ -1,14 +1,14 @@
 type PermissionMode = "default" | "plan" | "acceptEdits" | "bypassPermissions" | "dontAsk" | "auto";
 
 interface ParsedArgs {
-    permissionMode: PermissionMode,
-    model: string,
-    modelProvider: string,
-    resume: boolean,
-    thinking: boolean,
-    maxCost: number | undefined,
-    maxTurns: number | undefined,
-    prompt: string | undefined
+    permissionMode: PermissionMode;
+    model: string;
+    modelProvider: string;
+    resume: boolean;
+    thinking: boolean;
+    maxCost: number | undefined;
+    maxTurns: number | undefined;
+    prompt: string | undefined;
 }
 
 function parseArgs(): ParsedArgs {
