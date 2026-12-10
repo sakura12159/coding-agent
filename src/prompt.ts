@@ -1,7 +1,7 @@
-import os from 'node:os';
-import { execSync } from 'node:child_process';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import os from "node:os";
+import { execSync } from "node:child_process";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 
 const INCLUDE_REGEX = /^@(\.\/[^\s]+|~\/[^\s]+|\/[^\s]+)$/gm;
 const RESOLVE_INCLUDE_MAX_DEPTH = 5;
@@ -9,7 +9,7 @@ const SYSTEM_PROMPT_TEMPLATE = `You are Mini Claude Code, a lightweight coding a
 You help with software engineering tasks using the tools available to you.
 
 # Doing tasks
-- Do not propose changes to code you haven't read. Read files first.
+- Do not propose changes to code you haven"t read. Read files first.
 - Do not create files unless necessary. Prefer editing existing files.
 - Avoid over-engineering. Only make changes that were requested.
 
@@ -28,16 +28,16 @@ You help with software engineering tasks using the tools available to you.
 
 function getGitContext(): string {
   try {
-        const opts = { encoding: 'utf-8' as const, timeout: 3000, stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'] };
-        const branch = execSync('git rev-parse --abbrev-ref HEAD', opts).trim();
-        const log = execSync('git log --oneline -5', opts).trim();
-        const status = execSync('git status --short', opts).trim();
+        const opts = { encoding: "utf-8" as const, timeout: 3000, stdio: ["pipe", "pipe", "pipe"] as ["pipe", "pipe", "pipe"] };
+        const branch = execSync("git rev-parse --abbrev-ref HEAD", opts).trim();
+        const log = execSync("git log --oneline -5", opts).trim();
+        const status = execSync("git status --short", opts).trim();
         let result = `\nGit branch: ${branch}`;
         if (log) result += `\nRecent commits:\n${log}`;
         if (status) result += `\nGit status:\n${status}`;
         return result;
     } catch {
-        return '';
+        return "";
     }
 }
 
@@ -47,9 +47,9 @@ export function buildStaticSystemPrompt(): string {
 
 export function buildDynamicSystemPrompt(): string {
     const platform = `${os.platform} ${os.arch}`;
-    const shell = process.platform === 'win32'
-        ? (process.env.ComSpec || 'cmd.exe')
-        : (process.env.SHELL || '/bin/sh');
+    const shell = process.platform === "win32"
+        ? (process.env.ComSpec || "cmd.exe")
+        : (process.env.SHELL || "/bin/sh");
     
     return `# Environment
 Working directory: ${process.cwd()}
@@ -81,9 +81,9 @@ export function resolveInclude(
         INCLUDE_REGEX, 
         (_, path: string): string => {
             let resolved;
-            if (path.startsWith('~/')) {  // @~/foo.ts
+            if (path.startsWith("~/")) {  // @~/foo.ts
                 resolved = join(os.homedir(), path.slice(2));
-            } else if (path.startsWith('/')) {  // @/foo.ts
+            } else if (path.startsWith("/")) {  // @/foo.ts
                 resolved = path;
             } else {  // @./foo.ts
                 resolved = resolve(basePath, path);
@@ -94,7 +94,7 @@ export function resolveInclude(
             if (!existsSync(resolved)) return `<!-- not found ${path} -->`;
             try {
                 visited.add(resolved);
-                const includeContent = readFileSync(resolved, 'utf-8');
+                const includeContent = readFileSync(resolved, "utf-8");
                 return resolveInclude(includeContent, dirname(resolved), visited, depth + 1);
             } catch (e: any) {
                 return `<!-- error reading ${path} for ${e.message} -->`;
@@ -104,22 +104,22 @@ export function resolveInclude(
 }
 
 /**
- * 读取当前路径下 .claude/rules 中的 md 文件
+ * 读取当前路径下 .mini-claude/rules 中的 md 文件
  * 
  * @param dir - 当前路径
  */
 export function loadRules(dir: string): string {
-    const fullDir = join(dir, '.claude', 'rules');
-    if (!existsSync(fullDir)) return '';
+    const fullDir = join(dir, ".claude", "rules");
+    if (!existsSync(fullDir)) return "";
 
-    const files = readdirSync(fullDir).filter(file => file.endsWith('.md')).sort();
+    const files = readdirSync(fullDir).filter(file => file.endsWith(".md")).sort();
     const contents: string[] = [];
     for (const file of files) {
-        const content = readFileSync(join(fullDir, file), 'utf-8');
+        const content = readFileSync(join(fullDir, file), "utf-8");
         const resolved = resolveInclude(content, fullDir);  // 解析规则文件中的 include 内容
         contents.push(`<!-- rule: ${file} -->\n${resolved}`);
     }
-    return contents.length > 0 ? '\n\n## Rules\n' + contents.join('\n\n') : '';
+    return contents.length > 0 ? "\n\n## Rules\n" + contents.join("\n\n") : "";
 }
 
 /**
@@ -129,20 +129,20 @@ export function loadClaudeMd(): string {
     let dir = process.cwd();
     const contents: string[] = [];
     while (true) {
-        const path = join(dir, 'CLAUDE.md');
+        const path = join(dir, "CLAUDE.md");
         if (existsSync(path)) {
-            const content = readFileSync(path, 'utf-8');
+            const content = readFileSync(path, "utf-8");
             const resolved = resolveInclude(content, dir);  // 解析 CLAUDE.md 中的 include 内容
             contents.unshift(resolved);
         }
-        const parent = resolve(dir, '..');
+        const parent = resolve(dir, "..");
         if (parent === dir) break;  // 无父文件夹
         dir = parent;
     }
     const rules = loadRules(process.cwd());
     const claudeMd = contents.length > 0 
-        ? '\n\n# Project Instructions (CLAUDE.md)\n' + contents.join('\n\n---\n\n') 
-        : '';
+        ? "\n\n# Project Instructions (CLAUDE.md)\n" + contents.join("\n\n---\n\n") 
+        : "";
     return claudeMd + rules;
 }
 
@@ -172,16 +172,16 @@ export function loadSubDirClaudeMd(
     while (true) {
         // 判断当前目录相对于根目录的相对路径
         const rel = relative(rootPath, dir);
-        // rel === ''                   到达当前目录
-        // rel === '..' || '../foo'     在当前目录上级
+        // rel === ""                   到达当前目录
+        // rel === ".." || "../foo"     在当前目录上级
         // rel 为绝对路径，不在同一个盘符
-        if (!rel || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) break;
+        if (!rel || rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) break;
 
-        const path = join(dir, 'CLAUDE.md');
+        const path = join(dir, "CLAUDE.md");
         try {
             if (!visited.has(path) && existsSync(path)) {
                 if (statSync(path).isFile() && path !== absFilePath) {  // 防止 read_file 的目标为该 CLAUDE.md 文件
-                    const content = readFileSync(path, 'utf-8');
+                    const content = readFileSync(path, "utf-8");
                     const resolved = resolveInclude(content, dir, new Set([path]));
                     contents.unshift(
                         `<system-reminder>\nContents of ${path}:\n\n${resolved}\n</system-reminder>`
@@ -191,9 +191,9 @@ export function loadSubDirClaudeMd(
             }
         } catch {}
 
-        const parent = resolve(dir, '..');
+        const parent = resolve(dir, "..");
         if (dir === parent) break;
         dir = parent;
     }
-    return contents.join('\n\n');
+    return contents.join("\n\n");
 }
