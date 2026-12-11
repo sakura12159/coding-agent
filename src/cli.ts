@@ -6,6 +6,7 @@ interface ParsedArgs {
     modelProvider: string;
     resume: boolean;
     thinking: boolean;
+    sessionId: string | undefined;
     maxCost: number | undefined;
     maxTurns: number | undefined;
     prompt: string | undefined;
@@ -20,6 +21,7 @@ function parseArgs(): ParsedArgs {
     let resume = false;
     let maxCost: number | undefined;
     let maxTurns: number | undefined;
+    let sessionId: string | undefined;
     const extra: string[] = [];
 
     for (let i = 0; i < args.length; i++) {
@@ -35,7 +37,10 @@ function parseArgs(): ParsedArgs {
             case "-m":                  model = args[++i] || model;                 break;
             case "--model-provider":
             case "-mp":                 modelProvider = args[++i] || modelProvider; break;
-            case "--resume":            resume = true;                              break;
+            case "--resume":
+                resume = true;
+                if (!args[i + 1]?.startsWith("--")) sessionId = args[++i];
+                break;
             case "--max-cost":     
                 const mc = parseFloat(args[++i] as string);
                 if (!isNaN(mc)) maxCost = mc;
@@ -58,7 +63,7 @@ Options:
     --thinking              Enable extended thinking (Anthropic only)
     --model, -m             Model to use (default: deepseek-flash)
     --model-provider, -mp   Provider for the model (default: deepseek)
-    --resume                Resume the last session
+    --resume [session-id]   Resume the specified session or the last one
     --max-cost USD          Stop when estimated cost exceeds this amount
     --max-turns N           Stop after N agentic turns
     --help, -h              Show this help
@@ -97,9 +102,9 @@ Examples:
         modelProvider,
         resume,
         thinking,
+        sessionId,
         maxCost,
         maxTurns,
         prompt: extra.length > 0 ? extra.join(" ") : undefined
     }
 }
-
