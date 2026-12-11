@@ -19,9 +19,9 @@ function parseArgs(): ParsedArgs {
     let model = "deepseek-flash";
     let modelProvider = "deepseek";
     let resume = false;
+    let sessionId: string | undefined;
     let maxCost: number | undefined;
     let maxTurns: number | undefined;
-    let sessionId: string | undefined;
     const extra: string[] = [];
 
     for (let i = 0; i < args.length; i++) {
