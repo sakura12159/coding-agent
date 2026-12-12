@@ -1,3 +1,8 @@
+import * as readline from "node:readline";
+import { Agent } from "./agent.js";
+import { getLatestSessionId, loadSession } from "./session.js";
+import { printError, printPlanApprovalOptions, printPlanForApproval, printUserPrompt, printWelcome } from "./ui.js";
+
 type PermissionMode = "default" | "plan" | "acceptEdits" | "bypassPermissions" | "dontAsk" | "auto";
 
 interface ParsedArgs {
@@ -19,9 +24,9 @@ function parseArgs(): ParsedArgs {
     let model = "deepseek-flash";
     let modelProvider = "deepseek";
     let resume = false;
-    let sessionId: string | undefined;
-    let maxCost: number | undefined;
-    let maxTurns: number | undefined;
+    let sessionId: string | undefined = undefined;
+    let maxCost: number | undefined = undefined;
+    let maxTurns: number | undefined = undefined;
     const extra: string[] = [];
 
     for (let i = 0; i < args.length; i++) {
@@ -42,11 +47,11 @@ function parseArgs(): ParsedArgs {
                 if (!args[i + 1]?.startsWith("--")) sessionId = args[++i];
                 break;
             case "--max-cost":     
-                const mc = parseFloat(args[++i] as string);
+                const mc = parseFloat(args[++i]);
                 if (!isNaN(mc)) maxCost = mc;
                 break;
             case "--max-turns":
-                const mt = parseInt(args[++i] as string, 10);
+                const mt = parseInt(args[++i], 10);
                 if (!isNaN(mt)) maxTurns = mt;
                 break;
             case "--help":
@@ -93,7 +98,7 @@ Examples:
                 ); 
                 process.exit(0);
             default: 
-                extra.push(args[i] as string);
+                extra.push(args[i]);
         }
     }
     return {
@@ -108,3 +113,219 @@ Examples:
         prompt: extra.length > 0 ? extra.join(" ") : undefined
     }
 }
+
+async function runRepl(agent: Agent) {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+
+    // 设置确认时的回调函数
+    agent.setConfirmFn((_: string) => {
+        return new Promise(resolve => {
+            rl.question(
+                "  Allow? (y/n): ", 
+                answer => resolve(answer.toLowerCase().startsWith("y"))
+            );
+        });
+    });
+
+    // 设置多个选择时的回调函数
+    agent.setPlanApprovalFn((plan: string) => {
+        return new Promise(resolve => {
+            printPlanForApproval(plan);
+            printPlanApprovalOptions();
+
+            function askChoice() {
+                rl.question("  Enter choice (1-4): ", answer => {
+                    const choice = answer.trim();
+                    switch(choice) {
+                        case "1": resolve({ choice: "clear-and-execute" }); break;
+                        case "2": resolve({ choice: "execute" }); break;
+                        case "3": resolve({ choice: "manual-execute" }); break;
+                        case "4": 
+                            rl.question(" Feedback (what to changge): ", feedback => {
+                                resolve({ choice: "keep-planning", feedback: feedback.trim() || undefined });
+                            });
+                            break;
+                        default:
+                            console.log("  Invalid choice, enter 1, 2, 3 or 4.");
+                            askChoice();
+                    }
+                });
+            }
+
+            askChoice();
+        });
+    });
+
+    // 每次处理一行输入
+    let isStdinClosed = false;
+    let isBusy = false;
+    rl.on("close", () => {
+        isStdinClosed = true;
+        if (!isBusy) agent.close().finally(() => process.exit(0));
+    });
+
+    function askQuestion(): void {
+        if (isStdinClosed) {
+            agent.close().finally(() => process.exit(0));
+            return;
+        }
+
+        isBusy = false;
+        printUserPrompt();
+        rl.once("line", async (line) => {
+            isBusy = true;
+            sigIntCount = 0;
+            const input = line.trim();
+
+            // 无输入
+            if (!input) {
+                askQuestion();
+                return;
+            }
+            // 退出 REPL 模式
+            if (input === "exit" || input === "quit") {
+                console.log("\nBye!\n");
+                rl.close();
+                await agent.close();
+                process.exit(0);
+            }
+
+            // REPL 命令
+            if (input === "/clear") {
+                agent.clearHistory();
+                askQuestion();
+                return;
+            }
+            if (input === "/plan") {
+                agent.togglePlanMode();
+                askQuestion();
+                return;
+            }
+            if (input === "/cost") {
+                agent.showCost();
+                askQuestion();
+                return;
+            }
+            if (input === "/compact") {
+                try {
+                    await agent.compact();
+                } catch (e: any) {
+                    printError(e.message);
+                }
+                askQuestion();
+                return;
+            }
+            if (input === "/goal" || input.startsWith("/goal")) {
+                const condition = input.slice("/goal".length).trim();
+                if (!condition) {
+                    agent.showGoal();
+                    askQuestion();
+                    return;
+                } else {
+                    const directive = agent.setGoal(condition);
+                    try {
+                        await agent.pursueGoal(directive);
+                    } catch (e: any) {
+                        if (e.name !== "AbortError" && !e.message.includes("aborted")) printError(e.message);
+                    }
+                }
+                askQuestion();
+                return;
+            }
+            if (input === "/loop" || input.startsWith("/loop")) {
+                const command = input.slice("/loop".length).trim();
+                try {
+                    await agent.runLoop(command);
+                } catch (e: any) {
+                    if (e.name !== "AbortError" && !e.message.includes("aborted")) printError(e.message);
+                }
+                askQuestion();
+                return;
+            }
+            if (input === "/memory") {
+                askQuestion();
+                return;
+            }
+            if (input === "/skills") {
+                askQuestion();
+                return;
+            }
+            // 读取 skills
+            if (input.startsWith("/")) {
+                askQuestion();
+                return;
+            }
+            
+            // 未匹配到的输入
+            try {
+                await agent.chat(input);
+            } catch (e: any) {
+                if (e.name === "AbortError" || e.message?.includes("aborted")) {
+                    // 由中断处理负责
+                } else {
+                    printError(e.message);
+                }
+            }
+            askQuestion();
+        });
+    }
+
+    // 处理中断，如 ctrl + c
+    let sigIntCount = 0;
+    process.on("SIGINT", () => {
+        agent.stopLoop();
+        agent.stopLoop();
+        if (agent.isProcessing) {
+            agent.abort();
+            console.log("\n  (interrupted)");
+            sigIntCount = 0;
+        } else {
+            sigIntCount++;
+            if (sigIntCount >= 2) {
+                console.log("\nBye!\n");
+                agent.close().finally(() => process.exit(0));
+                return;
+            }
+            console.log("\n  Press Ctrl+C again to exit.");
+            printUserPrompt();
+        }
+    });
+
+    printWelcome();
+    askQuestion();
+}
+
+async function main() {
+    const args = parseArgs();
+    const apiKey = process.env.MINICLAUDE_API_KEY;
+    if (!apiKey) {
+        printError("Environment variable MINICLAUDE_API_KEY is required.");
+        process.exit(1);
+    }
+
+    const agent = new Agent(
+        args.permissionMode, 
+        args.model,
+        args.modelProvider,
+        apiKey,
+        args.thinking,
+        args.maxCost,
+        args.maxTurns
+    );
+
+    if (args.resume) {
+        if (!args.sessionId) args.sessionId = getLatestSessionId() ?? undefined;
+        if (args.sessionId) {
+            const data = loadSession(args.sessionId);
+            if (data) agent.restoreSession(data);
+        }
+    }
+
+    if (args.prompt) {
+        await agent.chat(args.prompt);
+    } else {
+        await runRepl(agent);
+    }
+}
+
+main();

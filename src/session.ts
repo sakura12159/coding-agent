@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 const SESSION_DIR = join(homedir(), ".mini-claude", "sessions");
 
-interface SessionMetaData {
+export interface SessionMetaData {
     id: string;
     cwd: string;
     createdAt: string;
@@ -12,7 +12,7 @@ interface SessionMetaData {
     messageCount: number;
 }
 
-interface SessionData {
+export interface SessionData {
     id: string;
     model: string;
     createdAt: string;

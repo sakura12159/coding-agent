@@ -8,7 +8,7 @@ import { getTools, executeTool } from "./tools.js";
 import { initChatModel } from "langchain";
 
 process.loadEnvFile("../.env");
-const apiKey = process.env.DEEPSEEK_API_KEY as string;
+const apiKey = process.env.MINICLAUDE_API_KEY as string;
 
 const config: RunnableConfig = {
     configurable: {
