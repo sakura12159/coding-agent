@@ -21,7 +21,7 @@ const config: RunnableConfig = {
 
 const model: string = "deepseek-flash";
 const modelProvider: string = "deepseek";
-const thinking: boolean = false;
+const thinking: boolean = true;
 
 const chatModel = await initChatModel(
     model,
@@ -46,6 +46,8 @@ const chat = async (query: string, messages: BaseMessageLike[]): Promise<void> =
 
     while (true) {        
         const response = await chatModel.invoke(messages, { tools: getTools(), configurable: config });
+        console.log(response)
+        break;
 
         const toolCalling = response.tool_calls?.length !== 0;
         const message = {

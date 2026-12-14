@@ -293,7 +293,7 @@ const webSearch = tool(
 );
 
 const webFetch = tool(
-    async function webFetch(input: {  urls: string[], query?: string }) {
+    async function webFetch(input: { urls: string[], query?: string }) {
         try {
             if (WEB_API_KEY === undefined) return "Error: web api key not found.";
 

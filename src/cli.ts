@@ -141,7 +141,7 @@ async function runRepl(agent: Agent) {
                         case "2": resolve({ choice: "execute" }); break;
                         case "3": resolve({ choice: "manual-execute" }); break;
                         case "4": 
-                            rl.question(" Feedback (what to changge): ", feedback => {
+                            rl.question(" Feedback (what to change): ", feedback => {
                                 resolve({ choice: "keep-planning", feedback: feedback.trim() || undefined });
                             });
                             break;
