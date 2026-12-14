@@ -108,7 +108,7 @@ export function printSubAgentEnd(type: string, description: string) {
 let spinnerTimer: ReturnType<typeof setInterval> | null = null;
 let spinnerFrameIdx = 0;
 
-export function startSpinner(label = "Thinking") {
+export function startSpinner(label: string = "Thinking") {
     if (spinnerTimer) return;
 
     spinnerFrameIdx = 0;
@@ -207,7 +207,6 @@ export function printToolResult(name: string, result: string) {
         printFileChangeResult(result);
         return;
     }
-    const TOOL_RESULT_MAX_LENGTH = 500;
     const truncated =
         result.length > TOOL_RESULT_MAX_LENGTH
         ? result.slice(0, TOOL_RESULT_MAX_LENGTH) + chalk.gray(`\n  ... (${result.length} chars total)`)
