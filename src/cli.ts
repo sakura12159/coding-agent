@@ -1,18 +1,17 @@
 import * as readline from "node:readline";
-import { Agent } from "./agent.js";
+import { Agent, type AgentOptions, type ModelProvider, type ReasoningEffort } from "./agent.js";
+import { type PermissionMode } from "./tools.js";
 import { getLatestSessionId, loadSession } from "./session.js";
 import { printError, printPlanApprovalOptions, printPlanForApproval, printUserPrompt, printWelcome } from "./ui.js";
 
-type PermissionMode = "default" | "plan" | "acceptEdits" | "bypassPermissions" | "dontAsk" | "auto";
-
 interface ParsedArgs {
     permissionMode: PermissionMode;
-    model: string;
-    modelProvider: string;
+    modelName: string;
+    modelProvider: ModelProvider;
     resume: boolean;
     thinking: boolean;
+    reasoningEffort: ReasoningEffort;
     sessionId: string | undefined;
-    maxCost: number | undefined;
     maxTurns: number | undefined;
     prompt: string | undefined;
 }
@@ -20,35 +19,32 @@ interface ParsedArgs {
 function parseArgs(): ParsedArgs {
     const args = process.argv.slice(2);
     let permissionMode: PermissionMode = "default";
+    let modelName = "deepseek-flash";
+    let modelProvider: ModelProvider = "deepseek";
     let thinking = false;
-    let model = "deepseek-flash";
-    let modelProvider = "deepseek";
+    let reasoningEffort: ReasoningEffort = "high";
     let resume = false;
     let sessionId: string | undefined = undefined;
-    let maxCost: number | undefined = undefined;
     let maxTurns: number | undefined = undefined;
     const extra: string[] = [];
 
     for (let i = 0; i < args.length; i++) {
         switch (args[i]) {
             case "--yolo": 
-            case "-y":                  permissionMode = "bypassPermissions";       break;
-            case "--plan":              permissionMode = "plan";                    break;
-            case "--accept-edits":      permissionMode = "acceptEdits";             break;
-            case "--dont-ask":          permissionMode = "dontAsk";                 break;
-            case "--auto":              permissionMode = "auto";                    break;
-            case "--thinking":          thinking = true;                            break;
+            case "-y":                  permissionMode = "bypassPermissions"; break;
+            case "--plan":              permissionMode = "plan"; break;
+            case "--accept-edits":      permissionMode = "acceptEdits"; break;
+            case "--dont-ask":          permissionMode = "dontAsk"; break;
+            case "--auto":              permissionMode = "auto"; break;
+            case "--thinking":          thinking = true; break;
+            case "--reasoning-effort":  reasoningEffort = args[++i] as ReasoningEffort || reasoningEffort; break;
             case "--model":
-            case "-m":                  model = args[++i] || model;                 break;
+            case "-m":                  modelName = args[++i] || modelName; break;
             case "--model-provider":
-            case "-mp":                 modelProvider = args[++i] || modelProvider; break;
+            case "-mp":                 modelProvider = args[++i] as ModelProvider || modelProvider; break;
             case "--resume":
                 resume = true;
                 if (!args[i + 1]?.startsWith("--")) sessionId = args[++i];
-                break;
-            case "--max-cost":     
-                const mc = parseFloat(args[++i]);
-                if (!isNaN(mc)) maxCost = mc;
                 break;
             case "--max-turns":
                 const mt = parseInt(args[++i], 10);
@@ -66,17 +62,17 @@ Options:
     --dont-ask              Auto-deny anything needing confirmation (for CI)
     --auto                  Auto Mode: an LLM classifier judges each action instead of asking
     --thinking              Enable extended thinking (Anthropic only)
+    --reasoning-effort      Reasoning effort for thinking (low/high/max, default: high)
     --model, -m             Model to use (default: deepseek-flash)
     --model-provider, -mp   Provider for the model (default: deepseek)
     --resume [session-id]   Resume the specified session or the last one
-    --max-cost USD          Stop when estimated cost exceeds this amount
     --max-turns N           Stop after N agentic turns
     --help, -h              Show this help
 
 REPL commands:
     /clear                      Clear conversation history
     /plan                       Toggle plan mode (read-only <-> normal)
-    /cost                       Show token usage and cost
+    /cost                       Show token usage
     /compact                    Manually compact conversation
     /goal <condition>           Pursue a goal across turns until an evaluator judges it met
     /goal                       Show the active goal"s status
@@ -91,7 +87,7 @@ Examples:
     mini-claude --yolo "run all tests and fix failures"
     mini-claude --plan "how would you refactor this?"
     mini-claude --accept-edits "add error handling to api.ts"
-    mini-claude --max-cost 0.50 --max-turns 20 "implement feature X"
+    mini-claude --max-turns 20 "implement feature X"
     mini-claude --resume
     mini-claude  # starts interactive REPL
 `
@@ -103,12 +99,12 @@ Examples:
     }
     return {
         permissionMode,
-        model,
+        modelName,
         modelProvider,
         resume,
         thinking,
+        reasoningEffort,
         sessionId,
-        maxCost,
         maxTurns,
         prompt: extra.length > 0 ? extra.join(" ") : undefined
     }
@@ -202,7 +198,7 @@ async function runRepl(agent: Agent) {
                 return;
             }
             if (input === "/cost") {
-                agent.showCost();
+                // todo
                 askQuestion();
                 return;
             }
@@ -302,16 +298,16 @@ async function main() {
         printError("Environment variable MINICLAUDE_API_KEY is required.");
         process.exit(1);
     }
+    const options: AgentOptions = {
+        permissionMode: args.permissionMode,
+        modelName: args.modelName,
+        modelProvider: args.modelProvider,
+        thinking: args.thinking,
+        reasoningEffort: args.reasoningEffort,
+        maxTurns: args.maxTurns
+    }
 
-    const agent = new Agent(
-        args.permissionMode, 
-        args.model,
-        args.modelProvider,
-        apiKey,
-        args.thinking,
-        args.maxCost,
-        args.maxTurns
-    );
+    const agent = new Agent(options);
 
     if (args.resume) {
         if (!args.sessionId) args.sessionId = getLatestSessionId() ?? undefined;

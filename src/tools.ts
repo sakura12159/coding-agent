@@ -1,7 +1,7 @@
 import z from "zod";
 import { dirname, join, resolve } from "node:path";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { tool, type StructuredToolInterface } from "@langchain/core/tools";
+import { tool, type DynamicStructuredTool } from "@langchain/core/tools";
 import { glob } from "glob";
 import { execSync } from "node:child_process";
 
@@ -17,6 +17,8 @@ const GREP_SEARCH_TIMEOUT_MS = 10000;
 const RUN_SHELL_BUFFER = 5 * 1024 * 1024;
 const RUN_SHELL_TIMEOUT_MS = 30000;
 const MAX_TOOL_RESULT_CHARS = 50000;
+
+export type PermissionMode = "default" | "plan" | "acceptEdits" | "bypassPermissions" | "dontAsk" | "auto";
 
 interface SearchResult {
     title: string;
@@ -371,7 +373,7 @@ const toolSearch = tool(
     }
 )
 
-const tools: StructuredToolInterface[] = [
+const tools: DynamicStructuredTool[] = [
     readFile,
     writeFile,
     editFile,
@@ -383,14 +385,14 @@ const tools: StructuredToolInterface[] = [
     toolSearch
 ]
 
-const deferredTools: StructuredToolInterface[] = [
+const deferredTools: DynamicStructuredTool[] = [
     enterPlanMode,
 ]
 
 const activatedToolNames: Set<string> = new Set();
 for (const t of tools) activatedToolNames.add(t.name);
 
-export function getTools(): StructuredToolInterface[] {
+export function getTools(): DynamicStructuredTool[] {
     return tools.concat(deferredTools.filter(t => activatedToolNames.has(t.name)));
 }
 
