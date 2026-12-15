@@ -373,7 +373,7 @@ const toolSearch = tool(
     }
 )
 
-const tools: DynamicStructuredTool[] = [
+export const tools: DynamicStructuredTool[] = [
     readFile,
     writeFile,
     editFile,
@@ -385,7 +385,7 @@ const tools: DynamicStructuredTool[] = [
     toolSearch
 ]
 
-const deferredTools: DynamicStructuredTool[] = [
+export const deferredTools: DynamicStructuredTool[] = [
     enterPlanMode,
 ]
 

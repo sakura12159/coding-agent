@@ -197,3 +197,39 @@ export function loadSubDirClaudeMd(
     }
     return contents.join("\n\n");
 }
+
+export function buildUserContextReminder(): string {
+    const date = new Date().toISOString().split("T")[0];
+    const claudeMd = loadClaudeMd();
+    const claudeMdSection = claudeMd ? `${claudeMd}\n` : "";
+    return `<system-reminder>
+As you answer the user's questions, you can use the following context:${claudeMdSection ? "\n" + claudeMdSection : ""}
+# currentDate
+Today's date is ${date}.
+
+IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.
+</system-reminder>`;
+}
+
+// plan 模式提示词
+export function buildPlanModePrompt(planFilePath: string): string {
+    return `
+
+# Plan Mode Active
+
+Plan mode is active. You MUST NOT make any edits (except the plan file below), run non-readonly tools, or make any changes to the system.
+
+## Plan File: ${planFilePath}
+Write your plan incrementally to this file using write_file or edit_file. This is the ONLY file you are allowed to edit.
+
+## Workflow
+1. **Explore**: Read code to understand the task. Use read_file, list_files, grep_search.
+2. **Design**: Design your implementation approach. Use the agent tool with type="plan" if the task is complex.
+3. **Write Plan**: Write a structured plan to the plan file including:
+   - **Context**: Why this change is needed
+   - **Steps**: Implementation steps with critical file paths
+   - **Verification**: How to test the changes
+4. **Exit**: Call exit_plan_mode when your plan is ready for user review.
+
+IMPORTANT: When your plan is complete, you MUST call exit_plan_mode. Do NOT ask the user to approve — exit_plan_mode handles that.`;
+}

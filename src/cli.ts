@@ -5,25 +5,25 @@ import { getLatestSessionId, loadSession } from "./session.js";
 import { printError, printPlanApprovalOptions, printPlanForApproval, printUserPrompt, printWelcome } from "./ui.js";
 
 interface ParsedArgs {
-    permissionMode: PermissionMode;
-    modelName: string;
-    modelProvider: ModelProvider;
-    resume: boolean;
-    thinking: boolean;
-    reasoningEffort: ReasoningEffort;
-    sessionId: string | undefined;
-    maxTurns: number | undefined;
-    prompt: string | undefined;
+    permissionMode?: PermissionMode;
+    modelName?: string;
+    modelProvider?: ModelProvider;
+    resume?: boolean;
+    thinking?: boolean;
+    reasoningEffort?: ReasoningEffort;
+    sessionId?: string;
+    maxTurns?: number;
+    prompt?: string;
 }
 
 function parseArgs(): ParsedArgs {
     const args = process.argv.slice(2);
-    let permissionMode: PermissionMode = "default";
-    let modelName = "deepseek-flash";
-    let modelProvider: ModelProvider = "deepseek";
-    let thinking = false;
-    let reasoningEffort: ReasoningEffort = "high";
-    let resume = false;
+    let permissionMode: PermissionMode | undefined = undefined;
+    let modelName: string | undefined = undefined;
+    let modelProvider: ModelProvider | undefined = undefined;
+    let thinking: boolean | undefined = undefined;
+    let reasoningEffort: ReasoningEffort | undefined = undefined;
+    let resume: boolean | undefined = undefined;
     let sessionId: string | undefined = undefined;
     let maxTurns: number | undefined = undefined;
     const extra: string[] = [];
@@ -37,14 +37,14 @@ function parseArgs(): ParsedArgs {
             case "--dont-ask":          permissionMode = "dontAsk"; break;
             case "--auto":              permissionMode = "auto"; break;
             case "--thinking":          thinking = true; break;
-            case "--reasoning-effort":  reasoningEffort = args[++i] as ReasoningEffort || reasoningEffort; break;
+            case "--reasoning-effort":  reasoningEffort = args[++i] as ReasoningEffort; break;
             case "--model":
-            case "-m":                  modelName = args[++i] || modelName; break;
+            case "-m":                  modelName = args[++i]; break;
             case "--model-provider":
-            case "-mp":                 modelProvider = args[++i] as ModelProvider || modelProvider; break;
+            case "-mp":                 modelProvider = args[++i] as ModelProvider; break;
             case "--resume":
                 resume = true;
-                if (!args[i + 1]?.startsWith("--")) sessionId = args[++i];
+                if (!args[i + 1].startsWith("-")) sessionId = args[++i];
                 break;
             case "--max-turns":
                 const mt = parseInt(args[++i], 10);

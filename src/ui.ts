@@ -43,7 +43,7 @@ export function printError(message: string) {
 }
 
 export function printInfo(message: string) {
-    console.log(chalk.cyan(`\n  ℹ ${message}`));
+    console.log(chalk.cyan(`\n  ! ${message}`));
 }
 
 export function printRetry(attempt: number, max: number, reason: string) {
@@ -59,14 +59,15 @@ export function printConfirmation(command: string) {
 }
 
 export function printSpentTokens(
-    promptTokens: number, 
-    completionTokens: number, 
-    cachedPrompt: number = 0
+    inputTokens: number, 
+    outputTokens: number, 
+    cacheHitInputTokens: number = 0,
+    cacheMissInputTokens: number = 0
 ) {
-    const cacheStr = cachedPrompt ? `, ${cachedPrompt} cached` : "";
+    const cacheStr = cacheHitInputTokens ? `, ${cacheHitInputTokens} cached` : "";
     console.log(
         chalk.gray(
-        `\n  Tokens: ${promptTokens} in / ${completionTokens} out${cacheStr}`
+        `\n  Tokens: ${inputTokens} in / ${outputTokens} out${cacheStr}`
         )
     );
 }
