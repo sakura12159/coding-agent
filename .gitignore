@@ -1,5 +1,5 @@
 node_modules/
 .env
 
-index.ts
-test.ts
+/src/index.ts
+/src/test.ts
