@@ -3,12 +3,17 @@ import { homedir } from "node:os";
 import { existsSync, mkdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { type DynamicStructuredTool } from "@langchain/core/tools";
-import { type ConfigurableModel } from "langchain/chat_models/universal";
 import { McpManager } from "./mcp.js";
 import { tools, type PermissionMode } from "./tools.js";
 import { loadSessionMetaData, type SessionData } from "./session.js";
 import { buildDynamicSystemPrompt, buildPlanModePrompt, buildStaticSystemPrompt, buildUserContextReminder } from "./prompt.js";
+import { ChatDeepSeek } from "@langchain/deepseek";
+import { ChatAnthropic } from "@langchain/anthropic";
+import { ChatOpenAI } from "@langchain/openai";
 
+const MAX_RETRIES = 2;
+
+export type Model = ChatDeepSeek | ChatAnthropic | ChatOpenAI;
 export type ModelProvider = "deepseek" | "anthropic" | "openai";
 export type ReasoningEffort = "low" | "high" | "max";
 
@@ -16,6 +21,7 @@ export interface AgentOptions {
     permissionMode?: PermissionMode;
     modelName?: string;
     modelProvider?: ModelProvider;
+    apiKey?: string;
     thinking?: boolean;
     reasoningEffort?: ReasoningEffort;
     sessionId?: string;
@@ -28,7 +34,7 @@ export interface AgentOptions {
 }
 
 export class Agent {
-    private model?: ConfigurableModel;
+    private model?: Model;
     private permissionMode: PermissionMode;
     private modelName: string;
     private modelProvider: ModelProvider;
@@ -55,6 +61,15 @@ export class Agent {
     private currentTurns: number = 0;
     private maxTurns?: number;
 
+    // /goal
+    private activeGoal: {
+        conditions: string;
+        iterations: number;
+        startedAt: string;
+        lastReason: string;
+    } | null = null;
+    private goalStopped: boolean = false;
+
     // plan
     private planPermissionMode: PermissionMode | null = null;
     private planFilePath: string | null = null;
@@ -62,18 +77,8 @@ export class Agent {
     private userContextReminder: string = "";
     private contextCleared: boolean = false;
 
-    private confirmFn?: ((message: string) => Promise<boolean>);
-    private planApprovalFn: (
-        (plan: string) => Promise<{
-            choice: "clear-and-execute" | "execute" | "manual-execute" | "keep-planning";
-            feedback?: string;
-        }>
-    ) | undefined = undefined;
-
     // 中止
     private abortController: AbortController | null = null;
-
-    get isProcessing(): boolean { return this.abortController !== null; };
 
     constructor(options: AgentOptions) {
         // 命令行参数
@@ -95,6 +100,10 @@ export class Agent {
             this.sessionId = randomUUID();
             this.sessionCreatedAt = new Date().toISOString();
         }
+        this.maxTurns = options.maxTurns;
+        this.confirmFn = options.confirmFn;
+        // 初始化 langchain 模型
+        this.model = this.initModel(options.apiKey);
         // 工具
         this.tools = tools;
         // 提示词
@@ -120,27 +129,51 @@ export class Agent {
         this.isSubAgent = options.isSubAgent || false;
     }
 
+    get isProcessing(): boolean { return this.abortController !== null; };
+
+    private confirmFn?: ((message: string) => Promise<boolean>);
+
+    private planApprovalFn?: (
+        (plan: string) => Promise<{
+            choice: "clear-and-execute" | "execute" | "manual-execute" | "keep-planning";
+            feedback?: string;
+        }>
+    );
+
     // model
-    private resolveModelKwargs(): Record<string, any> {
-        const modelKwargs: Record<string, any> = {};
+    private initModel(apiKey?: string): ChatDeepSeek | ChatAnthropic | ChatOpenAI | undefined {
+        let model = undefined;
         switch (this.modelProvider) {
             case "deepseek":
-                modelKwargs.thinking = { type: this.thinking ? "enabled" : "disabled" };
-                modelKwargs.reasoning_effort = this.reasoningEffort;
+                model = new ChatDeepSeek({
+                    model: this.modelName,
+                    apiKey: apiKey || process.env.DEEPSEEK_API_KEY,
+                    modelKwargs: {
+                        thinking: { type: this.thinking ? "enabled" : "disabled" },
+                        reasoning_effort: this.reasoningEffort
+                    },
+                    maxRetries: MAX_RETRIES
+                })
                 break;
             case "anthropic":
-                modelKwargs.thinking = { type: this.thinking ? "enabled" : "disabled" };
-                modelKwargs.output_config = { effort: this.reasoningEffort };
+                model = new ChatAnthropic({
+                    model: this.modelName,
+                    apiKey: apiKey || process.env.ANTHROPIC_API_KEY,
+                    thinking: { type: this.thinking ? "adaptive" : "disabled" },
+                    outputConfig: { effort: this.reasoningEffort },
+                    maxRetries: MAX_RETRIES
+                })
                 break;
             case "openai":
-                if (this.thinking) {
-                    modelKwargs.reasoning = { effort: this.reasoningEffort };
-                } else {
-                    modelKwargs.reasoning = { effort: "none" };
-                }
+                model = new ChatOpenAI({
+                    model: this.modelName,
+                    apiKey: apiKey || process.env.OPENAI_API_KEY,
+                    reasoning: { effort: this.thinking ? this.reasoningEffort : "none" },
+                    maxRetries: MAX_RETRIES
+                })
                 break;
         }
-        return modelKwargs;
+        return model;
     }
 
     // plan
