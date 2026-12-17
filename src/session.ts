@@ -7,7 +7,7 @@ const SESSION_DIR = join(homedir(), ".mini-claude", "sessions");
 export interface SessionMetaData {
     id: string;
     cwd: string;
-    createdAt: string;
+    startedAt: string;
     updatedAt: string;
     messageCount: number;
 }

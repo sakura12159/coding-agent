@@ -160,7 +160,7 @@ function safeRealPath(path: string): string {
  * @param visited - 访问过的路径集合
  * @param cwd - 可选的当前目录
  */
-export function loadSubDirClaudeMd(
+export function loadNestedClaudeMd(
     filePath: string,
     visited: Set<string>,
     cwd?: string

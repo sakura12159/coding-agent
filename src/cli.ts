@@ -1,7 +1,6 @@
 import * as readline from "node:readline";
 import { Agent, type AgentOptions, type ModelProvider, type ReasoningEffort } from "./agent.js";
 import { type PermissionMode } from "./tools.js";
-import { getLatestSessionId, loadSession } from "./session.js";
 import { printError, printPlanApprovalOptions, printPlanForApproval, printUserPrompt, printWelcome } from "./ui.js";
 
 interface ParsedArgs {
@@ -293,29 +292,32 @@ async function runRepl(agent: Agent) {
 
 async function main() {
     const args = parseArgs();
-    const apiKey = process.env.MINICLAUDE_API_KEY;
-    if (!apiKey) {
-        printError("Environment variable MINICLAUDE_API_KEY is required.");
+
+    let apiKey: string | null = null;
+    if (args.modelProvider === "anthropic" && process.env.ANTHROPIC_API_KEY) {
+        apiKey = process.env.ANTHROPIC_API_KEY;
+    } else if (args.modelProvider === "deepseek" && process.env.DEEPSEEK_API_KEY) {
+        apiKey = process.env.DEEPSEEK_API_KEY;
+    } else if (args.modelProvider === "openai" && process.env.OPENAI_API_KEY) {
+        apiKey = process.env.OPENAI_API_KEY;
+    } else {
+        printError(`Environment variable ${args.modelProvider?.toUpperCase()}_API_KEY is required.`);
         process.exit(1);
     }
+
     const options: AgentOptions = {
         permissionMode: args.permissionMode,
         modelName: args.modelName,
         modelProvider: args.modelProvider,
+        apiKey,
         thinking: args.thinking,
         reasoningEffort: args.reasoningEffort,
+        resume: args.resume,
+        sessionId: args.sessionId,
         maxTurns: args.maxTurns
     }
 
     const agent = new Agent(options);
-
-    if (args.resume) {
-        if (!args.sessionId) args.sessionId = getLatestSessionId() ?? undefined;
-        if (args.sessionId) {
-            const data = loadSession(args.sessionId);
-            if (data) agent.restoreSession(data);
-        }
-    }
 
     if (args.prompt) {
         await agent.chat(args.prompt);
