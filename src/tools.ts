@@ -399,9 +399,9 @@ export function getTools(): DynamicStructuredTool[] {
 /**
  * 根据工具名执行工具，截断过长输出
  * 
- * @param name - 工具名称
- * @param input - 工具输入
- * @param readFileState - 访问过的文件状态记录
+ * @param name 工具名称
+ * @param input 工具输入
+ * @param readFileState 访问过的文件状态记录
 */
 export async function executeTool(
     name: string, 

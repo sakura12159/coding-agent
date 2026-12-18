@@ -4,17 +4,18 @@ import { existsSync, mkdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import * as ui from "./ui.js"
 import { McpManager } from "./mcp.js";
-import { tools, type PermissionMode } from "./tools.js";
-import { getLatestSessionId, loadSessionMetaData, saveSession, saveSessionMetaData, type SessionData } from "./session.js";
-import { buildDynamicSystemPrompt, buildPlanModePrompt, buildStaticSystemPrompt, buildUserContextReminder } from "./prompt.js";
 import { ChatDeepSeek } from "@langchain/deepseek";
 import { ChatAnthropic } from "@langchain/anthropic";
 import { ChatOpenAI } from "@langchain/openai";
-import { type Message } from "@langchain/core/messages";
+import { AIMessage, ToolMessage, HumanMessage } from "@langchain/core/messages";
 import { type DynamicStructuredTool } from "@langchain/core/tools";
+import { tools, type PermissionMode } from "./tools.js";
+import { getLatestSessionId, loadSession, loadSessionMetaData, saveSession, saveSessionMetaData, type SessionData } from "./session.js";
+import { buildDynamicSystemPrompt, buildPlanModePrompt, buildStaticSystemPrompt, buildUserContextReminder } from "./prompt.js";
 
-const MAX_RETRIES = 2;
+const MAX_RETRIES = 5;
 
+type Message = HumanMessage | AIMessage | ToolMessage;
 export type Model = ChatDeepSeek | ChatAnthropic | ChatOpenAI;
 export type ModelProvider = "deepseek" | "anthropic" | "openai";
 export type ReasoningEffort = "low" | "high" | "max";
@@ -46,7 +47,8 @@ export class Agent {
     private sessionId: string;
     private sessionStartedAt: string;
     private systemPrompt: string;
-    private messages: Message[] = [];
+    private historyMessages: Message[] = [];
+    private incrementalMessages: Message[] = [];
     private tools: DynamicStructuredTool[] = [];
     private isSubAgent: boolean;
 
@@ -169,9 +171,26 @@ export class Agent {
         this.isSubAgent = options.isSubAgent || false;
     }
 
+    /**
+     * 获取所有消息，拼接历史与增量消息列表，不包括系统提示词与用户上下文注入内容
+     */
+    get messages(): Message[] {
+        return this.historyMessages.concat(this.incrementalMessages);
+    }
+
+    /**
+     * 运行状态标识
+     */
     get isProcessing(): boolean { 
         return this.abortController !== null; 
     };
+
+    /**
+     * 检查历史与增量消息中是否存在 HumanMessage
+     */
+    get needUserContextReminder(): boolean {
+        return !this.messages.some(m => m instanceof HumanMessage);
+    }
 
     private confirmFn?: ((message: string) => Promise<boolean>);
 
@@ -182,7 +201,23 @@ export class Agent {
         }>
     );
 
+    setConfirmFn(fn: (message: string) => Promise<boolean>): void {
+        this.confirmFn = fn;
+    }
+
+    setPlanApprovalFn(fn: (plan: string) => Promise<{
+        choice: "clear-and-execute" | "execute" | "manual-execute" | "keep-planning";
+        feedback?: string;
+    }>): void {
+        this.planApprovalFn = fn;
+    }
+
     // model
+    /**
+     * 初始化模型
+     * @param apiKey 与 modelProvider 对应的环境变量中的 apikey
+     * @returns langchain model
+     */
     private initModel(apiKey?: string): ChatDeepSeek | ChatAnthropic | ChatOpenAI | undefined {
         let model = undefined;
         switch (this.modelProvider) {
@@ -225,18 +260,53 @@ export class Agent {
         return join(dir, `plan-${this.sessionId}.md`);
     }
     
-    setConfirmFn(fn: (message: string) => Promise<boolean>): void {
-        this.confirmFn = fn;
+    // 会话历史恢复
+    private messageToSessionData(message: Message): SessionData | null {
+        const data: SessionData = {
+            id: randomUUID(),
+            role: "user",
+            content: message.content,
+            extra: {},
+            metadata: {
+                model: this.modelName,
+                createdAt: new Date().toISOString()
+            }
+        }
+        if (message instanceof HumanMessage) {
+            data.role = "user";
+        } else if (message instanceof AIMessage) {
+            data.role = "assistant";
+            if (message.tool_calls) data.extra.tool_calls = message.tool_calls;
+        } else if (message instanceof ToolMessage) {
+            data.role = "tool";
+            data.extra.tool_call_id = message.tool_call_id;
+        } else {
+            return null;
+        }
+        return data;
     }
 
-    setPlanApprovalFn(fn: (plan: string) => Promise<{
-        choice: "clear-and-execute" | "execute" | "manual-execute" | "keep-planning";
-        feedback?: string;
-    }>): void {
-        this.planApprovalFn = fn;
+    private sessionDataToMessage(data: SessionData): Message | null {
+        let Cls;
+        switch (data.role) {
+            case "assistant": Cls = AIMessage; break;
+            case "user": Cls = HumanMessage; break;
+            case "tool": Cls = ToolMessage; break;
+            default: return null;
+        }
+        const kwargs: any = {
+            id: data.id,
+            context: data.content
+        }
+        if (data.role === "assistant" && data.extra.tool_calls) kwargs.tool_calls = data.extra.tool_calls;
+        if (data.role === "tool") kwargs.tool_call_id = data.extra.tool_call_id;
+        return new Cls(kwargs);
     }
 
-    saveSession(): void {
+    /**
+     * 保存增量消息中的消息，以 append 形式写入文件
+     */
+    private saveSession(): void {
         try {
             let sessionMetaData = loadSessionMetaData(this.sessionId);
             if (!sessionMetaData) {
@@ -251,13 +321,9 @@ export class Agent {
             }
         
             const data: SessionData[] = [];
-            for (const message of this.messages) {
-                data.push({
-                    id: randomUUID(),
-                    model: this.modelName,
-                    createdAt: new Date().toISOString(),
-                    message
-                });
+            for (const message of this.incrementalMessages) {
+                const d = this.messageToSessionData(message);
+                if (d) data.push(d);
             }
             saveSession(this.sessionId, data);
 
@@ -271,9 +337,25 @@ export class Agent {
         } catch {}
     }
 
-    // todo
-    restoreSession(): void {}
+    /**
+     * 将对话历史文件中的消息存入 historyMessage 列表
+     */
+    private restoreSession(): void {
+        try {
+            const sessionData = loadSession(this.sessionId);
+            if (sessionData) {
+                for (const data of sessionData) {
+                    const m = this.sessionDataToMessage(data);
+                    if (m) this.historyMessages.push(m);
+                }
+            }
+        } catch {}
+    }
 
+    /**
+     * 对话主函数
+     * @param prompt 提示词
+     */
     async chat(prompt: string): Promise<void> {
         this.abortController = new AbortController();
         // chat

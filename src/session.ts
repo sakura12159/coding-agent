@@ -14,9 +14,16 @@ export interface SessionMetaData {
 
 export interface SessionData {
     id: string;
-    model: string;
-    createdAt: string;
-    message: any;
+    role: "assistant" | "user" | "tool";
+    content: any;
+    extra: {
+        tool_call_id?: string,
+        tool_calls?: any
+    }
+    metadata: {
+        model: string;
+        createdAt: string;
+    }
 }
 
 function ensureDir(): void {

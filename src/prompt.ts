@@ -65,10 +65,10 @@ Shell: ${shell}${getGitContext()}`;
  * @/foo.ts   绝对路径
  * @~/foo.ts  相对于用户 home 文件夹的路径
  * 
- * @param content - 要解析的字符串内容
- * @param basePath - 当前文件所在文件夹路径
- * @param visited - 访问过的文件路径，防止 include 的文件之间循环引用
- * @param depth - 当前嵌套深度
+ * @param content 要解析的字符串内容
+ * @param basePath 当前文件所在文件夹路径
+ * @param visited 访问过的文件路径，防止 include 的文件之间循环引用
+ * @param depth 当前嵌套深度
  */
 export function resolveInclude(
     content: string,
@@ -106,7 +106,7 @@ export function resolveInclude(
 /**
  * 读取当前路径下 .mini-claude/rules 中的 md 文件
  * 
- * @param dir - 当前路径
+ * @param dir 当前路径
  */
 export function loadRules(dir: string): string {
     const fullDir = join(dir, ".claude", "rules");
@@ -156,9 +156,9 @@ function safeRealPath(path: string): string {
 /**
  * 调用 read_file 时从文件所属目录向上至当前工作目录，加载未读取的 CLAUDE.md 文件，不包括当前工作目录
  * 
- * @param filePath - read_file 要读取的文件路径
- * @param visited - 访问过的路径集合
- * @param cwd - 可选的当前目录
+ * @param filePath read_file 要读取的文件路径
+ * @param visited 访问过的路径集合
+ * @param cwd 可选的当前目录
  */
 export function loadNestedClaudeMd(
     filePath: string,
