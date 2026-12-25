@@ -1,4 +1,7 @@
+import readline from "node:readline/promises";
 import chalk from "chalk";
+import stringWidth from "string-width";
+import sliceAnsi from 'slice-ansi';
 
 const PLAN_MAX_LINES = 60;
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -18,6 +21,140 @@ const TOOL_ICONS_MAPPING: Record<string, string> = {
     agent: "🤖",
 };
 
+let rl: readline.Interface | null = null;
+let rlClosed = false;
+let basePrompt = "Query: ";
+
+// pending 行状态
+let pendingLine = "";  // 当前未提交的文本
+let hasRenderedPendingLine = false;  // 屏幕上是否已渲染 pending 文本行
+
+// 旋转动画
+let spinnerTimer: ReturnType<typeof setInterval> | null = null;
+let spinnerFrame = 0;
+let spinnerLabel = "";
+let spinnerActive = false;
+
+/**
+ * 获取终端最大宽度
+ */
+function getTerminalMaxWidth(): number {
+    return Math.max(20, process.stdout.columns ?? 80 - 1);  // 留 1 列防自动换行
+}
+
+/**
+ * 光标向上移动一物理行
+ */
+function moveUp() {
+    process.stdout.write("\x1b[1A");
+}
+
+/**
+ * 清除光标所在行
+ */
+function clearCurrentLine() {
+    process.stdout.write("\r\x1b[2K");
+}
+
+/**
+ * 在光标所在行绘制旋转动画的一帧
+ */
+function drawSpinner() {
+    if (!spinnerActive) return;
+    process.stdout.write(chalk.dim(`  ${SPINNER_FRAMES[spinnerFrame]} ${spinnerLabel}`));
+}
+
+/** 
+ * 清除屏幕上已渲染的 pending 内容与 spinner 行，光标回到 pending 起点 
+ */
+function clearRenderedPendingAndSpinnerLine() {
+    if (spinnerActive) clearCurrentLine();
+    if (hasRenderedPendingLine) {
+        // 上移清 pending 文本行
+        if (spinnerActive) moveUp();
+        clearCurrentLine();
+        hasRenderedPendingLine = false;
+    }
+}
+
+/** 
+ * 在当前光标位置渲染 pending 内容 + spinner 
+ */
+function renderPendingAndSpinnerLine() {
+    clearRenderedPendingAndSpinnerLine();
+    if (pendingLine) {
+        process.stdout.write(pendingLine);
+        hasRenderedPendingLine = true;
+    }
+    if (spinnerActive) {
+        if (hasRenderedPendingLine) process.stdout.write("\n");
+        drawSpinner();
+    }
+}
+
+/** 
+ * 固定当前 pending 行为永久输出
+ */
+export function fixPendingLine() {
+    if (!pendingLine) return;
+    clearRenderedPendingAndSpinnerLine();
+    process.stdout.write(pendingLine + "\n");
+    pendingLine = "";
+    hasRenderedPendingLine = false;
+    drawSpinner();
+}
+
+/**
+ * 绑定 rl
+ * @param iface rl 接口
+ * @param prompt 用户提示词
+ */
+export function attachReadline(iface: readline.Interface, prompt?: string) {
+    rl = iface;
+    if (prompt) basePrompt = prompt;
+    rlClosed = false;
+    rl.on("close", () => rlClosed = true);
+    rl.setPrompt(basePrompt);
+}
+
+/**
+ * 开始定时绘制旋转动画
+ * @param label 旋转动画的提示文字
+ */
+export function startSpinner(label: string) {
+    if (spinnerActive) {
+        // 已运行：只更新 label，不主动重画（等下次 timer 或 printAssistantText）
+        spinnerLabel = label;
+        return;
+    }
+
+    spinnerActive = true;
+    spinnerFrame = 0;
+    spinnerLabel = label;
+    clearCurrentLine();
+    drawSpinner();
+    spinnerTimer = setInterval(() => {
+        spinnerFrame = (spinnerFrame + 1) % SPINNER_FRAMES.length;
+        clearCurrentLine();
+        drawSpinner();
+    }, SPINNER_FRAME_INTERVAL);
+}
+
+/**
+ * 停止绘制旋转动画
+ */
+export function stopSpinner() {
+     fixPendingLine();  // 提交未完成的 pending 行
+    if (spinnerActive) {
+        clearInterval(spinnerTimer!);
+        spinnerTimer = null;
+        spinnerActive = false;
+        clearCurrentLine();   // 清 spinner 行
+    }
+    // 只恢复 prompt 配置，不显示 —— 主循环的 rl.question 会显示
+    if (rl && !rlClosed) rl.setPrompt(basePrompt);
+}
+
 export function printWelcome() {
     console.log(
         chalk.bold.cyan("\n  Mini Claude Code") + chalk.gray(" - A coding agent\n")
@@ -30,8 +167,62 @@ export function printUserPrompt() {
     process.stdout.write(chalk.bold.green("\n> "));
 }
 
-export function printAssistantText(text: string) {
-    process.stdout.write(text);
+/**
+ * 输出模型回复，保证旋转动画一直在命令行的提示行
+ * @param text 要输出的文字
+ * @param isNewLine 是否需要另起一行输出
+ */
+export function printAssistantText(text: string, isNewLine: boolean = false) {
+    if (isNewLine) fixPendingLine();
+    if (!text) return;
+    const normalized = text.replace(/\r\n?/g, "\n");  // \r\n / \r → \n
+    const segments = normalized.split("\n");
+
+    // 前 n-1 段（以 \n 结尾）：提交为历史行
+    for (let i = 0; i < segments.length - 1; i++) {
+        clearRenderedPendingAndSpinnerLine();
+        process.stdout.write(pendingLine + segments[i] + "\n");
+        pendingLine = "";
+        drawSpinner();  // spinner 落到新行
+    }
+    
+    // 最后一段：作为 pending，逐字符追加（超宽主动换行）
+    clearRenderedPendingAndSpinnerLine();
+    const tail = segments[segments.length - 1];
+    const maxWidth = getTerminalMaxWidth();
+    const fullLine = pendingLine + tail;
+    if (stringWidth(fullLine) <= maxWidth) {
+        // 没超宽，直接渲染
+        pendingLine = fullLine;
+        renderPendingAndSpinnerLine();
+    } else {
+        // 超宽：先提交已有的 pendingLine（如果有），再把 tail 按宽度切片
+        if (pendingLine) {
+            clearRenderedPendingAndSpinnerLine();
+            process.stdout.write(pendingLine + "\n");
+            pendingLine = "";
+            drawSpinner();
+        }
+
+        let remaining = tail;
+        while (stringWidth(remaining) > maxWidth) {
+            const chunk = sliceAnsi(remaining, 0, maxWidth);
+            if (chunk === "") {
+                // 宽字符边界，退化为取一个码点
+                const first = [...remaining][0];
+                clearRenderedPendingAndSpinnerLine();
+                process.stdout.write(first + "\n");
+                remaining = remaining.slice(first.length);
+            } else {
+                clearRenderedPendingAndSpinnerLine();
+                process.stdout.write(chunk + "\n");
+                remaining = sliceAnsi(remaining, maxWidth);
+            }
+            drawSpinner();
+        }
+        pendingLine = remaining;  // 剩余部分
+    }
+    renderPendingAndSpinnerLine();
 }
 
 export function printDivider() {
@@ -103,35 +294,6 @@ export function printSubAgentEnd(type: string, description: string) {
     console.log(
         chalk.magenta(`  └─ Sub-agent [${type}] completed`)
     );
-}
-
-// 旋转动画
-let spinnerTimer: ReturnType<typeof setInterval> | null = null;
-let spinnerFrameIdx = 0;
-
-export function startSpinner(label: string = "Thinking") {
-    if (spinnerTimer) return;
-
-    spinnerFrameIdx = 0;
-    process.stdout.write(chalk.gray(`\n  ${SPINNER_FRAMES[0]} ${label}...`));
-    spinnerTimer = setInterval(() => {
-            spinnerFrameIdx++;
-            if (spinnerFrameIdx == SPINNER_FRAMES.length) spinnerFrameIdx = 0;
-            // 光标回到行首绘制下一帧
-            process.stdout.write(
-                `\r${chalk.gray(`  ${SPINNER_FRAMES[spinnerFrameIdx]} ${label}...`)}`
-            )
-        }, 
-        SPINNER_FRAME_INTERVAL
-    );
-}
-
-export function stopSpinner() {
-    if (spinnerTimer) {
-        clearInterval(spinnerTimer);
-        spinnerTimer = null;
-        process.stdout.write("\r\x1b[K");  // 清除当前行
-    }
 }
 
 function getToolIcon(name: string): string {

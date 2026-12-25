@@ -17,8 +17,8 @@ export interface SessionData {
     role: "assistant" | "user" | "tool";
     content: any;
     extra: {
-        tool_call_id?: string,
-        tool_calls?: any
+        toolCallId?: string,
+        toolCalls?: any
     }
     metadata: {
         model: string;
