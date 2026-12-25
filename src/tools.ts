@@ -373,7 +373,7 @@ const toolSearch = tool(
     }
 )
 
-export const tools: DynamicStructuredTool[] = [
+const tools: DynamicStructuredTool[] = [
     readFile,
     writeFile,
     editFile,

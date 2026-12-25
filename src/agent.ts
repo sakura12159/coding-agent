@@ -2,16 +2,18 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { existsSync, mkdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import * as ui from "./ui.js"
-import { McpManager } from "./mcp.js";
+import chalk from "chalk";
 import { ChatDeepSeek } from "@langchain/deepseek";
 import { ChatAnthropic } from "@langchain/anthropic";
 import { ChatOpenAI } from "@langchain/openai";
-import { AIMessage, ToolMessage, HumanMessage } from "@langchain/core/messages";
+import { AIMessage, ToolMessage, HumanMessage, SystemMessage } from "@langchain/core/messages";
 import { type DynamicStructuredTool } from "@langchain/core/tools";
-import { tools, type PermissionMode } from "./tools.js";
+import * as ui from "./ui.js"
+import { McpManager } from "./mcp.js";
+import { executeTool, getTools, type PermissionMode } from "./tools.js";
 import { getLatestSessionId, loadSession, loadSessionMetaData, saveSession, saveSessionMetaData, type SessionData } from "./session.js";
 import { buildDynamicSystemPrompt, buildPlanModePrompt, buildStaticSystemPrompt, buildUserContextReminder } from "./prompt.js";
+
 
 const MAX_RETRIES = 5;
 
@@ -19,6 +21,33 @@ type Message = HumanMessage | AIMessage | ToolMessage;
 export type Model = ChatDeepSeek | ChatAnthropic | ChatOpenAI;
 export type ModelProvider = "deepseek" | "anthropic" | "openai";
 export type ReasoningEffort = "low" | "high" | "max";
+
+function isRetryable(error: any): boolean {
+    const status = error?.status || error?.statusCode;
+    if ([429, 503, 529].includes(status)) return true;
+    if (error?.code === "ECONNRESET" || error?.code === "ETIMEDOUT") return true;
+    if (error?.message?.includes("overloaded")) return true;
+    return false;
+}
+
+async function withRetry<T>(
+  fn: (signal?: AbortSignal) => Promise<T>,
+  signal?: AbortSignal,
+  maxRetries = 3
+): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+        try {
+            return await fn(signal);
+        } catch (error: any) {
+            if (signal?.aborted) throw error;
+            if (attempt >= maxRetries || !isRetryable(error)) throw error;
+            const delay = Math.min(1000 * Math.pow(2, attempt), 30000) + Math.random() * 1000;
+            const reason = error?.status ? `HTTP ${error.status}` : error?.code || "network error";
+            ui.printRetry(attempt + 1, maxRetries, reason);
+            await new Promise((r) => setTimeout(r, delay));
+        }
+    }
+}
 
 export interface AgentOptions {
     permissionMode?: PermissionMode;
@@ -35,6 +64,23 @@ export interface AgentOptions {
     customSystemPrompt?: string;
     customTools?: DynamicStructuredTool[];
     isSubAgent?: boolean;
+}
+
+interface StreamResponse {
+    id: string,
+    content: string;
+    reasoningContent?: string;
+    toolCalls?: {
+        id: string,
+        name: string,
+        args: string
+    }[];
+    usage?: {
+        inputTokens: number;
+        outputTokens: number;
+        totalTokens: number;
+        cacheHitInputTokens: number;
+    }
 }
 
 export class Agent {
@@ -147,7 +193,7 @@ export class Agent {
         // 初始化 langchain 模型
         this.model = this.initModel(options.apiKey);
         // 工具
-        this.tools = tools;
+        this.tools = getTools();
         // 提示词
         let staticSystemPrompt, dynamicSystemPrompt;
         if (options.customSystemPrompt) {
@@ -172,10 +218,10 @@ export class Agent {
     }
 
     /**
-     * 获取所有消息，拼接历史与增量消息列表，不包括系统提示词与用户上下文注入内容
+     * 获取所有消息，拼接历史与增量消息列表，包括系统提示词与用户上下文注入内容
      */
-    get messages(): Message[] {
-        return this.historyMessages.concat(this.incrementalMessages);
+    get messages(): (SystemMessage | Message)[] {
+        return [new SystemMessage({ content: this.systemPrompt }), ...this.historyMessages, ...this.incrementalMessages];
     }
 
     /**
@@ -183,13 +229,21 @@ export class Agent {
      */
     get isProcessing(): boolean { 
         return this.abortController !== null; 
-    };
+    }
 
     /**
      * 检查历史与增量消息中是否存在 HumanMessage
      */
     get needUserContextReminder(): boolean {
         return !this.messages.some(m => m instanceof HumanMessage);
+    }
+
+    /**
+     * 是否在使用 OpenAI-based @langchain/deepseek
+     * 用于修复流式传输导致的 tool_call 丢失问题
+     */
+    get isUsingDeepSeek(): boolean {
+        return ["openai", "deepseek"].includes(this.modelProvider);
     }
 
     private confirmFn?: ((message: string) => Promise<boolean>);
@@ -276,10 +330,10 @@ export class Agent {
             data.role = "user";
         } else if (message instanceof AIMessage) {
             data.role = "assistant";
-            if (message.tool_calls) data.extra.tool_calls = message.tool_calls;
+            if (message.tool_calls) data.extra.toolCalls = message.tool_calls;
         } else if (message instanceof ToolMessage) {
             data.role = "tool";
-            data.extra.tool_call_id = message.tool_call_id;
+            data.extra.toolCallId = message.tool_call_id;
         } else {
             return null;
         }
@@ -298,8 +352,8 @@ export class Agent {
             id: data.id,
             context: data.content
         }
-        if (data.role === "assistant" && data.extra.tool_calls) kwargs.tool_calls = data.extra.tool_calls;
-        if (data.role === "tool") kwargs.tool_call_id = data.extra.tool_call_id;
+        if (data.role === "assistant" && data.extra.toolCalls) kwargs.tool_calls = data.extra.toolCalls;
+        if (data.role === "tool") kwargs.tool_call_id = data.extra.toolCallId;
         return new Cls(kwargs);
     }
 
@@ -353,23 +407,265 @@ export class Agent {
     }
 
     /**
+     * 向 messages 列表中压入消息
+     * @param params 消息参数
+     */
+    private appendMessage(
+        params: {
+            id?: string,
+            role: "assistant" | "user" | "tool",
+            content?: string,
+            reasoningContent?: string,
+            toolCallId?: string,
+            toolCalls?: {
+                id: string,
+                name: string,
+                args: string
+            }[]
+        }
+    ): void {
+        const kwargs: Record<string, any> = { 
+            id: params.id || randomUUID(),
+            contentBlocks: []
+        };
+        switch (params.role) {
+            case "assistant":
+                if (params.content) kwargs.contentBlocks.push({ type: "text", text: params.content });
+                if (params.reasoningContent) kwargs.contentBlocks.push({ type: "reasoning", reasoning: params.reasoningContent });
+                if (params.toolCalls) kwargs.tool_calls = params.toolCalls || undefined;
+                this.incrementalMessages.push(new AIMessage(kwargs));
+                break;
+            case "user":
+                if (params.content) kwargs.contentBlocks.push({ type: "text", text: params.content });
+                this.incrementalMessages.push(new HumanMessage(kwargs));
+                break;
+            case "tool":
+                if (!params.toolCallId) {
+                    ui.printError("Attribute tool_call_id must exist in ToolMessage.");
+                    return;
+                }
+                if (params.content) kwargs.contentBlocks.push({ type: "text", text: params.content });
+                this.incrementalMessages.push(new ToolMessage({ tool_call_id: params.toolCallId, ...kwargs }));
+                break;
+        }
+    }
+
+    async stream(): Promise<StreamResponse> {
+        return withRetry<StreamResponse>(async signal => {
+            if (!this.isSubAgent) ui.startSpinner("Streaming...");
+            const stream = await this.model!.stream(this.messages, { tools: this.tools, signal });
+            if (!this.isSubAgent) ui.stopSpinner();
+
+            let id: string = "";
+            let content: string = "";
+            let reasoningContent: string = "";
+            const toolCallIdMap = new Map<string, { id: string, name: string, args: string }>();
+            const toolCallChunkIndexMap = new Map<number, { id: string, name: string, args: string }>();
+            const usage = {
+                inputTokens: 0,
+                outputTokens: 0,
+                totalTokens: 0,
+                cacheHitInputTokens: 0
+            }
+            let isThinking: boolean = false;
+            let preIsText: boolean = false;
+            
+            for await (const chunk of stream) {
+                if (chunk.id) id = chunk.id;            
+                for (const block of chunk.contentBlocks) {
+                    switch (block.type) {
+                        case "text":
+                            if (!block.text) break;
+                            content += block.text;
+                            if (isThinking) {
+                                isThinking = false;
+                                if (!this.isSubAgent) ui.stopSpinner();
+                            }
+                            if (!preIsText && !this.isSubAgent) {
+                                ui.printAssistantText("\nResponse: ", true);
+                            }
+                            preIsText = true;
+                            if (!this.isSubAgent) ui.printAssistantText(block.text);
+                            break;
+                        case "reasoning":
+                            if (!block.reasoning) break;
+                            reasoningContent += block.reasoning;
+                            preIsText = false;
+                            if (!isThinking) {
+                                isThinking = true;
+                                if (!this.isSubAgent) {
+                                    ui.startSpinner("Thinking...");
+                                    ui.printAssistantText(chalk.dim("\n  [think] -> "), true);
+                                }
+                            }
+                            if (!this.isSubAgent) ui.printAssistantText(chalk.dim(block.reasoning));
+                            break;
+                    }
+                }
+                // tool_call_chunk 单独处理：
+                // 因 langchain 解析携带 index 的 tool_call_chunk 失败，
+                // 会导致 tool call 参数被拦截
+                if (chunk.tool_call_chunks) {
+                    for (const tcc of chunk.tool_call_chunks) {
+                        if (tcc.index !== undefined) {
+                            if (!toolCallChunkIndexMap.has(tcc.index)) {
+                                toolCallChunkIndexMap.set(tcc.index, { id: tcc.id || randomUUID(), name: "", args: "" });
+                            }
+                            if (tcc.name) toolCallChunkIndexMap.get(tcc.index)!.name = tcc.name;
+                            if (tcc.args) toolCallChunkIndexMap.get(tcc.index)!.args += tcc.args;
+                        } else if (tcc.id !== undefined) {
+                            if (!toolCallIdMap.has(tcc.id)) {
+                                toolCallIdMap.set(tcc.id, { id: tcc.id, name: "", args: "" });
+                            }
+                            if (tcc.name) toolCallIdMap.get(tcc.id)!.name = tcc.name;
+                            if (tcc.args) toolCallIdMap.get(tcc.id)!.args += tcc.args;
+                        }
+                    }
+                }
+                if (chunk.usage_metadata) {
+                    usage.inputTokens = chunk.usage_metadata.input_tokens;
+                    usage.outputTokens = chunk.usage_metadata.output_tokens;
+                    usage.totalTokens = chunk.usage_metadata.total_tokens;
+                    usage.cacheHitInputTokens = chunk.usage_metadata.input_token_details?.cache_read || 0;
+                }
+            }
+            if (!this.isSubAgent) ui.stopSpinner();
+
+            const toolCalls = toolCallIdMap.values().toArray().concat(toolCallChunkIndexMap.values().toArray());
+            return {
+                id,
+                content, 
+                reasoningContent, 
+                toolCalls, 
+                usage 
+            };
+        }, this.abortController?.signal)
+    };
+
+    /**
      * 对话主函数
      * @param prompt 提示词
      */
     async chat(prompt: string): Promise<void> {
         this.abortController = new AbortController();
-        // chat
-        this.abortController = null;
 
+        // start
+        this.appendMessage({ 
+            role: "user", 
+            content: this.needUserContextReminder && this.userContextReminder 
+                ? `${this.userContextReminder}\n\n${prompt}`
+                : prompt
+        });
+        // 轮首压缩
+        await this.checkAndCompact();
+        // memory prefetch
+        await this.startMemoryPrefetchForTurn();
+        // 对话循环
+        while (true) {
+            if (this.abortController.signal.aborted) break;
+            // 循环开始，压缩历史
+            this.runCompressionPipeline();
+            // 消耗 memory
+            await this.consumeMemoryPrefetchIfReady();
+            // 请求模型
+            const response = await this.stream();
+            this.lastApiCalledAt = Date.now();
+            // token 消耗追踪
+            if (response.usage) {
+                this.totalInputTokens += response.usage.inputTokens;
+                this.totalOutputTokens += response.usage.outputTokens;
+                this.totalCacheHitInputTokens += response.usage.cacheHitInputTokens;
+                this.totalCacheMissInputTokens += response.usage.totalTokens - response.usage.cacheHitInputTokens;
+                this.lastInputTokens = response.usage.totalTokens;
+            }
+            // 添加当前模型回复
+            const kwargs: Record<string, any> = { content: response.content };
+            if (this.thinking) kwargs.reasoningContent = response.reasoningContent;
+            if (response.toolCalls) kwargs.toolCalls = response.toolCalls;
+            this.appendMessage({ id: response.id, role: "assistant", ...kwargs });
+            // 如果没有工具调用，结束
+            const toolCalls = response.toolCalls;
+            if (!toolCalls || toolCalls.length === 0) {
+                if (!this.isSubAgent) {
+                    ui.printSpentTokens(
+                        this.totalInputTokens,
+                        this.totalOutputTokens,
+                        this.totalCacheHitInputTokens,
+                        this.totalCacheMissInputTokens
+                    );
+                }
+                break;
+            }
+            // 工具执行成本控制
+            this.currentTurns++;
+            const budget = this.checkBudget();
+            if (budget.exceeded) {
+                ui.printInfo(`Budget exceeded: ${budget.reason}`);
+                for (const toolCall of toolCalls) {
+                    this.appendMessage({
+                        role: "tool",
+                        content: `Tool call not executed: ${budget.reason}`,
+                        toolCallId: toolCall.id,
+                    });
+                }
+                break;
+            }
+            // 执行工具，返回工具执行结果
+            if (!this.isSubAgent) ui.startSpinner("Function calling...");
+            for (const tc of toolCalls) {
+                ui.printAssistantText(chalk.dim(`\n  [function call] -> ${tc.name}(${tc.args})`), true);
+                let args, toolResult;
+                try {
+                    args = JSON.parse(tc.args);
+                    toolResult = await executeTool(tc.name, args, this.readFileState);
+                } catch (e: any) {
+                    toolResult = `Tool execution failed (${e.message}).`;
+                }
+                this.appendMessage({ id: tc.id, role: "tool", content: toolResult, toolCallId: tc.id });
+            }
+            if (!this.isSubAgent) ui.stopSpinner();
+            // 处理 @langchain/deepseek 继承 @langchain/openai 流式工具结果回传丢失 reasoning_content 的问题
+            if (this.isUsingDeepSeek && this.thinking) {
+                for (const msg of this.incrementalMessages) {
+                    if (msg instanceof AIMessage && msg.tool_calls?.length && !msg.additional_kwargs.reasoning_content) {
+                        // 如果 additional_kwargs 中还没有 reasoning_content，
+                        // 就从内容块中提取并回填
+                        const reasoningBlock = msg.contentBlocks?.find(b => b.type === "reasoning");
+                        if (reasoningBlock) msg.additional_kwargs.reasoning_content = reasoningBlock.reasoning;
+                    }
+                }
+            }
+        }
+        this.abortController = null;
         if (!this.isSubAgent) {
             ui.printDivider();
             this.saveSession();
         }
     }
 
-    togglePlanMode(): string { return "" }
+    // 子 agent
 
-    async compact() {}
+    // 历史压缩
+    async compact() {};
+
+    async checkAndCompact() {}
+
+    runCompressionPipeline() {}
+
+    // memory 提取
+    async startMemoryPrefetchForTurn() {}
+
+    async consumeMemoryPrefetchIfReady() {}
+
+    // 成本控制
+    private checkBudget(): { exceeded: boolean; reason?: string } {
+        if (this.maxTurns !== undefined && this.currentTurns >= this.maxTurns) {
+            return { exceeded: true, reason: `Turn limit reached (${this.currentTurns} >= ${this.maxTurns}).` };
+        }
+        return { exceeded: false };
+    }
+
+    togglePlanMode(): string { return "" }    
 
     async runLoop(command: string) {}
 
