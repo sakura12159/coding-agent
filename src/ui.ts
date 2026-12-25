@@ -121,7 +121,7 @@ export function attachReadline(iface: readline.Interface, prompt?: string) {
  * 开始定时绘制旋转动画
  * @param label 旋转动画的提示文字
  */
-export function startSpinner(label: string) {
+export function startSpinner(label: string = "") {
     if (spinnerActive) {
         // 已运行：只更新 label，不主动重画（等下次 timer 或 printAssistantText）
         spinnerLabel = label;
