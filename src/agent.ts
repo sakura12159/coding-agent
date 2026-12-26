@@ -14,8 +14,7 @@ import { executeTool, getTools, type PermissionMode } from "./tools.js";
 import { getLatestSessionId, loadSession, loadSessionMetaData, saveSession, saveSessionMetaData, type SessionData } from "./session.js";
 import { buildDynamicSystemPrompt, buildPlanModePrompt, buildStaticSystemPrompt, buildUserContextReminder } from "./prompt.js";
 
-
-const MAX_RETRIES = 5;
+const MAX_RETRIES = 3;
 
 type Message = HumanMessage | AIMessage | ToolMessage;
 export type Model = ChatDeepSeek | ChatAnthropic | ChatOpenAI;
@@ -407,7 +406,7 @@ export class Agent {
     }
 
     /**
-     * 向 messages 列表中压入消息
+     * 向增量列表中压入消息
      * @param params 消息参数
      */
     private appendMessage(
@@ -432,7 +431,7 @@ export class Agent {
             case "assistant":
                 if (params.content) kwargs.contentBlocks.push({ type: "text", text: params.content });
                 if (params.reasoningContent) kwargs.contentBlocks.push({ type: "reasoning", reasoning: params.reasoningContent });
-                if (params.toolCalls) kwargs.tool_calls = params.toolCalls || undefined;
+                if (params.toolCalls) kwargs.tool_calls = params.toolCalls;
                 this.incrementalMessages.push(new AIMessage(kwargs));
                 break;
             case "user":
@@ -450,6 +449,10 @@ export class Agent {
         }
     }
 
+    /**
+     * 流式传输
+     * @returns 流式响应
+     */
     async stream(): Promise<StreamResponse> {
         return withRetry<StreamResponse>(async signal => {
             if (!this.isSubAgent) ui.startSpinner("Streaming...");
@@ -482,10 +485,10 @@ export class Agent {
                                 if (!this.isSubAgent) ui.stopSpinner();
                             }
                             if (!preIsText && !this.isSubAgent) {
-                                ui.printAssistantText("\nResponse: ", true);
+                                ui.printText("\nResponse: ", true);
                             }
                             preIsText = true;
-                            if (!this.isSubAgent) ui.printAssistantText(block.text);
+                            if (!this.isSubAgent) ui.printText(block.text);
                             break;
                         case "reasoning":
                             if (!block.reasoning) break;
@@ -495,10 +498,10 @@ export class Agent {
                                 isThinking = true;
                                 if (!this.isSubAgent) {
                                     ui.startSpinner("Thinking...");
-                                    ui.printAssistantText(chalk.dim("\n  [think] -> "), true);
+                                    ui.printText(chalk.dim("\n  [think] "), true);
                                 }
                             }
-                            if (!this.isSubAgent) ui.printAssistantText(chalk.dim(block.reasoning));
+                            if (!this.isSubAgent) ui.printText(chalk.dim(block.reasoning));
                             break;
                     }
                 }
@@ -579,10 +582,13 @@ export class Agent {
                 this.lastInputTokens = response.usage.totalTokens;
             }
             // 添加当前模型回复
-            const kwargs: Record<string, any> = { content: response.content };
-            if (this.thinking) kwargs.reasoningContent = response.reasoningContent;
-            if (response.toolCalls) kwargs.toolCalls = response.toolCalls;
-            this.appendMessage({ id: response.id, role: "assistant", ...kwargs });
+            this.appendMessage({ 
+                id: response.id, 
+                role: "assistant", 
+                content: response.content,
+                reasoningContent: response.reasoningContent,
+                toolCalls: response.toolCalls
+            });
             // 如果没有工具调用，结束
             const toolCalls = response.toolCalls;
             if (!toolCalls || toolCalls.length === 0) {
@@ -610,17 +616,21 @@ export class Agent {
                 }
                 break;
             }
+            // 执行工具之前查询权限 todo
+
             // 执行工具，返回工具执行结果
             if (!this.isSubAgent) ui.startSpinner("Function calling...");
             for (const tc of toolCalls) {
-                ui.printAssistantText(chalk.dim(`\n  [function call] -> ${tc.name}(${tc.args})`), true);
+                ui.printText(chalk.dim(`\n  [function call] -> ${tc.name}(${tc.args})`), true);
                 let args, toolResult;
                 try {
                     args = JSON.parse(tc.args);
+                    ui.printToolCall(tc.name, args);
                     toolResult = await executeTool(tc.name, args, this.readFileState);
                 } catch (e: any) {
                     toolResult = `Tool execution failed (${e.message}).`;
                 }
+                ui.printToolResult(tc.name, toolResult);
                 this.appendMessage({ id: tc.id, role: "tool", content: toolResult, toolCallId: tc.id });
             }
             if (!this.isSubAgent) ui.stopSpinner();

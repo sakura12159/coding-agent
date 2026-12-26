@@ -164,15 +164,15 @@ export function printWelcome() {
 }
 
 export function printUserPrompt() {
-    process.stdout.write(chalk.bold.green("\n> "));
+    process.stdout.write(chalk.bold.green("Query: "));
 }
 
 /**
- * 输出模型回复，保证旋转动画一直在命令行的提示行
+ * 终端输出，保证旋转动画（如果有）一直在命令行的提示行
  * @param text 要输出的文字
  * @param isNewLine 是否需要另起一行输出
  */
-export function printAssistantText(text: string, isNewLine: boolean = false) {
+export function printText(text: string, isNewLine: boolean = false) {
     if (isNewLine) fixPendingLine();
     if (!text) return;
     const normalized = text.replace(/\r\n?/g, "\n");  // \r\n / \r → \n
@@ -226,21 +226,19 @@ export function printAssistantText(text: string, isNewLine: boolean = false) {
 }
 
 export function printDivider() {
-    console.log(chalk.gray("\n  " + "─".repeat(50)));
+    console.log(chalk.gray("\n" + "─".repeat(50) + "\n"));
 }
 
 export function printError(message: string) {
-    console.error(chalk.red(`\n  Error: ${message}`));
+    printText(chalk.red(`\n  Error: ${message}`), true);
 }
 
 export function printInfo(message: string) {
-    console.log(chalk.cyan(`\n  ! ${message}`));
+    printText(chalk.cyan(`\n  ! ${message}`), true);
 }
 
 export function printRetry(attempt: number, max: number, reason: string) {
-    console.log(
-        chalk.yellow(`\n  ↻ Retry ${attempt}/${max}: ${reason}`)
-    );
+    printText(chalk.yellow(`\n  ↻ Retry ${attempt}/${max}: ${reason}`), true);
 }
 
 export function printConfirmation(command: string) {
@@ -285,15 +283,11 @@ export function printPlanApprovalOptions() {
 }
 
 export function printSubAgentStart(type: string, description: string) {
-    console.log(
-        chalk.magenta(`\n  ┌─ Sub-agent [${type}]: ${description}`)
-    );
+    printText(chalk.magenta(`\n  ┌─ Sub-agent [${type}]: ${description}`), true);
 }
 
 export function printSubAgentEnd(type: string, description: string) {
-    console.log(
-        chalk.magenta(`  └─ Sub-agent [${type}] completed`)
-    );
+    printText(chalk.magenta(`  └─ Sub-agent [${type}] completed`), true);
 }
 
 function getToolIcon(name: string): string {
@@ -303,11 +297,11 @@ function getToolIcon(name: string): string {
 function getToolSummary(name: string, input: Record<string, any>): string {
     switch (name) {
         case "read_file":
-            return input.file_path;
+            return input.filePath;
         case "write_file":
-            return input.file_path;
+            return input.filePath;
         case "edit_file":
-            return input.file_path;
+            return input.filePath;
         case "list_files":
             return input.pattern;
         case "grep_search":
@@ -321,7 +315,7 @@ function getToolSummary(name: string, input: Record<string, any>): string {
         case "web_fetch":
             return input.urls[0] + (input.urls.length > 1 ? "..." : "");
         case "skill":
-            return input.skill_name;
+            return input.skillName;
         case "agent":
             return `[${input.type || "general"}] ${input.description || ""}`;
         default:
@@ -332,13 +326,13 @@ function getToolSummary(name: string, input: Record<string, any>): string {
 export function printToolCall(name: string, input: Record<string, any>) {
     const icon = getToolIcon(name);
     const summary = getToolSummary(name, input);
-    console.log(chalk.yellow(`\n  ${icon} ${name}`) + chalk.gray(` ${summary}`));
+    printText(chalk.yellow(`\n  ${icon} ${name}`) + chalk.gray(` ${summary}`), true);
 }
 
 function printFileChangeResult(result: string) {
     const lines = result.split("\n");
     // 工具运行消息
-    console.log(chalk.dim("  " + lines[0]));
+    printText(chalk.dim("  " + lines[0]), true);
 
     const contentLines = lines.slice(1);
     const displayLines = contentLines.slice(0, FILE_DIFF_MAX_LENGTH);
@@ -347,20 +341,20 @@ function printFileChangeResult(result: string) {
         if (!line.trim()) continue;
         if (line.startsWith("@@")) {
             // Diff header
-            console.log(chalk.cyan("  " + line));
+            printText(chalk.cyan("  " + line), true);
         } else if (line.startsWith("- ")) {
             // 删除的行
-            console.log(chalk.red("  " + line));
+            printText(chalk.red("  " + line), true);
         } else if (line.startsWith("+ ")) {
             // 添加的行
-            console.log(chalk.green("  " + line));
+            printText(chalk.green("  " + line), true);
         } else {
             // 预览行
-            console.log(chalk.dim("  " + line));
+            printText(chalk.dim("  " + line), true);
         }
     }
     if (contentLines.length > FILE_DIFF_MAX_LENGTH) {
-        console.log(chalk.gray(`  ... (${contentLines.length - FILE_DIFF_MAX_LENGTH} more lines)`));
+        printText(chalk.gray(`  ... (${contentLines.length - FILE_DIFF_MAX_LENGTH} more lines)`), true);
     }
 }
 
@@ -374,6 +368,6 @@ export function printToolResult(name: string, result: string) {
         result.length > TOOL_RESULT_MAX_LENGTH
         ? result.slice(0, TOOL_RESULT_MAX_LENGTH) + chalk.gray(`\n  ... (${result.length} chars total)`)
         : result;
-    const lines = truncated.split("\n").map((l) => "  " + l);
-    console.log(chalk.dim(lines.join("\n")));
+    const lines = truncated.split("\n").map(l => "  " + l);
+    printText(chalk.dim(lines.join("\n")), true);
 }
