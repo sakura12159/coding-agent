@@ -1,9 +1,10 @@
-import z from "zod";
 import { dirname, join, resolve } from "node:path";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { tool, type DynamicStructuredTool } from "@langchain/core/tools";
 import { glob } from "glob";
 import { execSync } from "node:child_process";
+import z from "zod";
+import { tool, type DynamicStructuredTool } from "@langchain/core/tools";
+import { homedir } from "node:os";
 
 process.loadEnvFile("../.env");
 const WEB_API_KEY = process.env.TAVILY_API_KEY;
@@ -17,19 +18,54 @@ const GREP_SEARCH_TIMEOUT_MS = 10000;
 const RUN_SHELL_BUFFER = 5 * 1024 * 1024;
 const RUN_SHELL_TIMEOUT_MS = 30000;
 const MAX_TOOL_RESULT_CHARS = 50000;
+const READ_TOOLS = new Set(["read_file", "list_files", "grep_search", "web_search", "web_fetch"]);
+const EDIT_TOOLS = new Set(["write_file", "edit_file"]);
+// 线程安全的可并行工具
+export const CONCURRENCY_SAFE_TOOLS = new Set(["read_file", "list_files", "grep_search", "web_search", "web_fetch"]);
+// 具有潜在危险性的指令
+const DANGEROUS_PATTERNS = [
+    /\brm\s/,
+    /\bgit\s+(push|reset|clean|checkout\s+\.)/,
+    /\bsudo\b/,
+    /\bmkfs\b/,
+    /\bdd\s/,
+    />\s*\/dev\//,
+    /\bkill\b/,
+    /\bpkill\b/,
+    /\breboot\b/,
+    /\bshutdown\b/,
+    // Windows dangerous commands
+    /\bdel\s/i,
+    /\brmdir\s/i,
+    /\bformat\s/i,
+    /\btaskkill\s/i,
+    /\bRemove-Item\s/i,
+    /\bStop-Process\s/i,
+];
 
 export type PermissionMode = "default" | "plan" | "acceptEdits" | "bypassPermissions" | "dontAsk" | "auto";
 
+// 网络搜索结果
 interface SearchResult {
     title: string;
     url: string;
     content: string;
     publishedDate: string;
 }
-
+// 网络提取结果
 interface FetchResult {
     url: string;
     content: string;
+}
+// 解析规则
+interface ParsedRule {
+    toolName: string;
+    pattern: string | null;
+}
+// 工具权限规则
+interface PermissionRules {
+    allow: ParsedRule[];
+    deny: ParsedRule[];
 }
 
 const readFile = tool(
@@ -295,7 +331,7 @@ const webSearch = tool(
 );
 
 const webFetch = tool(
-    async function webFetch(input: { urls: string[], query?: string }) {
+    async (input: { urls: string[], query?: string }): Promise<string> => {
         try {
             if (WEB_API_KEY === undefined) return "Error: web api key not found.";
 
@@ -343,6 +379,37 @@ const webFetch = tool(
     }
 );
 
+const skill = tool(
+    (input: { skillName: string, args?: string }) => {
+    },
+    {
+        name: "skill",
+        description: "Invoke a registered skill by name. Skills are prompt templates loaded from .mini-claude/skills/. Returns the skill's resolved prompt to follow.",
+        schema: z.object(
+            {
+                skillName: z.string().describe("The name of the skill to invoke"),
+                args: z.string().optional().describe("Optional arguments to pass to the skill")
+            }
+        )
+    }
+);
+
+const agent = tool(
+    (input: {  }) => {
+    },
+    {
+        name: "agent",
+        description: "Launch a sub-agent to handle a task autonomously. Sub-agents have isolated context and return their result. Types: 'explore' (read-only, fast search), 'plan' (read-only, structured planning), 'general' (full tools).",
+        schema: z.object(
+            {
+                description: z.string().describe("Short (3-5 word) description of the sub-agent's task"),
+                prompt: z.string().describe("Detailed task instructions for the sub-agent"),
+                type: z.enum(["explore", "plan", "general"]).optional().default("general").describe("Agent type: explore (read-only), plan (planning), general (full tools). Default: general")
+            }
+        )
+    }
+);
+
 const enterPlanMode = tool(
     (input: {}) => {},
     {
@@ -351,7 +418,17 @@ const enterPlanMode = tool(
         schema: z.object({}),
         extras: { defer_loading: true }
     }
-)
+);
+
+const exitPlanMode = tool(
+    (input: {}) => {},
+    {
+        name: "exit_plan_mode",
+        description: "Exit plan mode after you have finished writing your plan to the plan file. The user will review and approve the plan before you proceed with implementation.",
+        schema: z.object({}),
+        extras: { defer_loading: true }
+    }
+);
 
 const toolSearch = tool(
     (input: { query: string }) => {
@@ -371,7 +448,7 @@ const toolSearch = tool(
             }
         )
     }
-)
+);
 
 const tools: DynamicStructuredTool[] = [
     readFile,
@@ -383,18 +460,19 @@ const tools: DynamicStructuredTool[] = [
     webSearch,
     webFetch,
     toolSearch
-]
+];
 
 export const deferredTools: DynamicStructuredTool[] = [
     enterPlanMode,
-]
+    exitPlanMode
+];
 
 const activatedToolNames: Set<string> = new Set();
 for (const t of tools) activatedToolNames.add(t.name);
 
 export function getTools(): DynamicStructuredTool[] {
     return tools.concat(deferredTools.filter(t => activatedToolNames.has(t.name)));
-}
+};
 
 /**
  * 根据工具名执行工具，截断过长输出
@@ -478,4 +556,177 @@ export async function executeTool(
     }
     
     return result;
+}
+
+// 用户规则与工具权限
+let cachedRules: PermissionRules | null = null;
+
+/**
+ * 当前命令是否存在潜在危险
+ */
+export function isDangerous(command: string): boolean {
+    return DANGEROUS_PATTERNS.some(p => p.test(command));
+}
+
+/**
+ * 解析 settings.json 中的规则内容
+ * @param rule 规则字符串
+ * @returns 解析的规则
+ */
+function parseRule(rule: string): ParsedRule {
+    const match = rule.match(/^([a-z_]+)\((.+)\)$/);
+    if (match) {
+        return { toolName: match[1], pattern: match[2] };
+    }
+    return { toolName: rule, pattern: null };
+}
+
+function loadSettings(filePath: string): any {
+    if (!existsSync(filePath)) return null;
+    try {
+        return JSON.parse(readFileSync(filePath, "utf-8"));
+    } catch { return null; }
+}
+
+/**
+ * 加载配置文件中的工具权限
+ * @returns 工具权限设置
+ */
+export function loadPermissionRules(): PermissionRules {
+    if (cachedRules) return cachedRules;
+
+    const allow: ParsedRule[] = [];
+    const deny: ParsedRule[] = [];
+
+    // 加载用户总配置 (~/.mini-claude/settings.json)
+    const userSettings = loadSettings(join(homedir(), ".mini-claude", "settings.json"));
+    // 加载当前工作目录下的项目配置 (.mini-claude/settings.json)
+    const projectSettings = loadSettings(join(process.cwd(), ".mini-claude", "settings.json"));
+
+    for (const settings of [userSettings, projectSettings]) {
+    if (!settings?.permissions) continue;
+    if (Array.isArray(settings.permissions.allow)) {
+        for (const r of settings.permissions.allow) allow.push(parseRule(r));
+    }
+    if (Array.isArray(settings.permissions.deny)) {
+        for (const r of settings.permissions.deny) deny.push(parseRule(r));
+    }
+}
+
+    cachedRules = { allow, deny };
+    return cachedRules;
+}
+
+/**
+ * 检查工具名与输入是否与规则相匹配
+ * @param rule 规则
+ * @param toolName 工具名
+ * @param input 工具输入
+ * @returns 是否匹配
+ */
+function matchesRule(rule: ParsedRule, toolName: string, input: Record<string, any>): boolean {
+    if (rule.toolName !== toolName) return false;
+    if (!rule.pattern) return true; // 对工具输入没有要求
+
+    // 取待匹配的值
+    let value = "";
+    if (toolName === "run_shell") value = input.command || "";
+    else if (input.filePath) value = input.filePath;
+    else return true;
+
+    const pattern = rule.pattern;
+    // 后缀为 * 的 pattern 作为前缀匹配
+    if (pattern.endsWith("*")) {
+        return value.startsWith(pattern.slice(0, -1));
+    }
+    return value === pattern;
+}
+
+/**
+ * 根据规则检查工具权限
+ * @param toolName 工具名 
+ * @param input 工具输入
+ * @returns 工具权限
+ */
+function checkPermissionRules(
+    toolName: string,
+    input: Record<string, any>
+): "allow" | "deny" | null {
+    const rules = loadPermissionRules();
+    // 先匹配 deny 的工具列表
+    if (rules.deny.some(rule => matchesRule(rule, toolName, input))) return "deny";
+    // 再匹配 allow 的工具列表
+    if (rules.allow.some(rule => matchesRule(rule, toolName, input))) return "allow";
+    return null;
+}
+
+/**
+ * 工具权限检查，结合了 settings.json 中的 rule 和 permission mode
+ * @param toolName 工具名称
+ * @param input 工具输入
+ * @param mode permission mode
+ * @param planFilePath plan 模式的文件路径
+ * @returns 工具权限，confirm 需要用户确认
+ */
+export function checkPermission(
+    toolName: string,
+    input: Record<string, any>,
+    mode: PermissionMode = "default",
+    planFilePath?: string
+): { action: "allow" | "deny" | "confirm"; message?: string } {
+    // 先检查 settings.json 中的 rule 规定
+    // deny 优先级最高
+    const ruleResult = checkPermissionRules(toolName, input);
+    if (ruleResult === "deny") {
+        return { action: "deny", message: `Denied by permission rule for ${toolName}` };
+    }
+
+    // plan mode 下，只有 plan file 可更改，shell 命令会被拒绝
+    if (mode === "plan") {
+        if (EDIT_TOOLS.has(toolName)) {
+            if (planFilePath && input.filePath === planFilePath) {
+                return { action: "allow" };
+            }
+            return { action: "deny", message: `Blocked in plan mode: ${toolName}` };
+        }
+        if (toolName === "run_shell") {
+            return { action: "deny", message: "Shell commands blocked in plan mode" };
+        }
+    }
+
+    // - bypassPermissions mode 下
+    // - 已经 allow 的工具
+    // - 只读工具
+    // - plan mode 相关工具
+    // - acceptEdits mode 下文件更改类工具
+    // 跳过用户 confirm
+    if (mode === "bypassPermissions" 
+        || ruleResult === "allow"
+        || READ_TOOLS.has(toolName)
+        || toolName === "enter_plan_mode" 
+        || toolName === "exit_plan_mode"
+        || mode === "acceptEdits" && EDIT_TOOLS.has(toolName)) return { action: "allow" };
+
+    // 确定需要用户 confirm 的情况
+    let needsConfirm = false;
+    let confirmMessage = "";
+    if (toolName === "run_shell" && isDangerous(input.command)) {
+        needsConfirm = true;
+        confirmMessage = input.command;
+    } else if (toolName === "write_file" && !existsSync(input.file_path)) {
+        needsConfirm = true;
+        confirmMessage = `write new file: ${input.file_path}`;
+    } else if (toolName === "edit_file" && !existsSync(input.file_path)) {
+        needsConfirm = true;
+        confirmMessage = `edit non-existent file: ${input.file_path}`;
+    }
+    if (needsConfirm) {
+        // dontAsk mode 下自动 deny 需要用户 confirm 的情况
+        if (mode === "dontAsk") {
+            return { action: "deny", message: `Auto-denied (dontAsk mode): ${confirmMessage}` };
+        }
+        return { action: "confirm", message: confirmMessage };
+    }
+
+    return { action: "allow" };
 }
