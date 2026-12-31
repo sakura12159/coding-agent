@@ -1,7 +1,8 @@
 import { join } from "node:path";
 import { homedir } from "node:os";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import * as readline from "node:readline";
 import chalk from "chalk";
 import { ChatDeepSeek } from "@langchain/deepseek";
 import { ChatAnthropic } from "@langchain/anthropic";
@@ -10,16 +11,18 @@ import { AIMessage, ToolMessage, HumanMessage, SystemMessage } from "@langchain/
 import { type DynamicStructuredTool } from "@langchain/core/tools";
 import * as ui from "./ui.js"
 import { McpManager } from "./mcp.js";
-import { executeTool, getTools, type PermissionMode } from "./tools.js";
+import { checkPermission, CONCURRENCY_SAFE_TOOLS, executeTool, getTools, processToolResult, type PermissionMode } from "./tools.js";
 import { getLatestSessionId, loadSession, loadSessionMetaData, saveSession, saveSessionMetaData, type SessionData } from "./session.js";
 import { buildDynamicSystemPrompt, buildPlanModePrompt, buildStaticSystemPrompt, buildUserContextReminder } from "./prompt.js";
 
 const MAX_RETRIES = 3;
 
-type Message = HumanMessage | AIMessage | ToolMessage;
 export type Model = ChatDeepSeek | ChatAnthropic | ChatOpenAI;
 export type ModelProvider = "deepseek" | "anthropic" | "openai";
 export type ReasoningEffort = "low" | "high" | "max";
+type Message = HumanMessage | AIMessage | ToolMessage;
+type GatheredToolCall = { id: string, name: string, args: string };
+type ToolCall = { id: string, toolName: string, input: Record<string, any> };
 
 function isRetryable(error: any): boolean {
     const status = error?.status || error?.statusCode;
@@ -69,11 +72,7 @@ interface StreamResponse {
     id: string,
     content: string;
     reasoningContent?: string;
-    toolCalls?: {
-        id: string,
-        name: string,
-        args: string
-    }[];
+    toolCalls?: GatheredToolCall[];
     usage?: {
         inputTokens: number;
         outputTokens: number;
@@ -153,7 +152,7 @@ export class Agent {
     private abortController: AbortController | null = null;
 
     // 子 agent
-    private outputBuffer: string[] | null = [];
+    private outputBuffer: string[] = [];
 
     // 其他
     private readFileState: Map<string, number> = new Map();  // 文件读取时间 absPath -> mtimeMs
@@ -462,8 +461,8 @@ export class Agent {
             let id: string = "";
             let content: string = "";
             let reasoningContent: string = "";
-            const toolCallIdMap = new Map<string, { id: string, name: string, args: string }>();
-            const toolCallChunkIndexMap = new Map<number, { id: string, name: string, args: string }>();
+            const toolCallIdMap = new Map<string, GatheredToolCall>();
+            const toolCallChunkIndexMap = new Map<number, GatheredToolCall>();
             const usage = {
                 inputTokens: 0,
                 outputTokens: 0,
@@ -488,7 +487,11 @@ export class Agent {
                                 ui.printText("\nResponse: ", true);
                             }
                             preIsText = true;
-                            if (!this.isSubAgent) ui.printText(block.text);
+                            if (!this.isSubAgent) {
+                                ui.printText(block.text);
+                            } else {
+                                this.outputBuffer.push(block.text);
+                            }
                             break;
                         case "reasoning":
                             if (!block.reasoning) break;
@@ -616,23 +619,98 @@ export class Agent {
                 }
                 break;
             }
-            // 执行工具之前查询权限 todo
-
-            // 执行工具，返回工具执行结果
-            if (!this.isSubAgent) ui.startSpinner("Function calling...");
+            // 执行工具之前查询权限
+            const checkedToolCalls: (ToolCall & { allowed: boolean, result?: string })[] = [];
             for (const tc of toolCalls) {
-                ui.printText(chalk.dim(`\n  [function call] -> ${tc.name}(${tc.args})`), true);
-                let args, toolResult;
+                if (this.abortController.signal.aborted) break;
+                const toolName = tc.name;
+                let input: Record<string, any>;
                 try {
-                    args = JSON.parse(tc.args);
-                    ui.printToolCall(tc.name, args);
-                    toolResult = await executeTool(tc.name, args, this.readFileState);
-                } catch (e: any) {
-                    toolResult = `Tool execution failed (${e.message}).`;
+                    input = JSON.parse(tc.args);
+                } catch {
+                    input = {};
                 }
-                ui.printToolResult(tc.name, toolResult);
-                this.appendMessage({ id: tc.id, role: "tool", content: toolResult, toolCallId: tc.id });
+                ui.printToolCall(toolName, input);
+                // 权限检查
+                const permission = this.permissionMode === "auto"
+                    ? await this.classifyToolCall(toolName, input)
+                    : checkPermission(toolName, input, this.permissionMode, this.planFilePath || undefined);
+                if (permission.action === "deny") {
+                    ui.printInfo(`Denied: ${permission.message}`);
+                    checkedToolCalls.push({ id: tc.id, toolName: tc.name, input, allowed: false, result: `Action denied: ${permission.message}` });
+                    continue;
+                }
+                if (permission.action === "confirm" && permission.message) {
+                    // auto 模式下 permission.message 携带的是 reason，不可 cache
+                    // 其余模式下携带的是确认路径，可以放到路径白名单中
+                    const cacheable = this.permissionMode !== "auto";
+                    if (!cacheable || !this.confirmedPaths.has(permission.message)) {
+                        const confirmed = await this.confirmCommand(permission.message);
+                        if (!confirmed) {
+                            checkedToolCalls.push({ id: tc.id, toolName: tc.name, input, allowed: false, result: "Action denied by the user." });
+                            continue;
+                        }
+                        if (cacheable) this.confirmedPaths.add(permission.message);
+                    }
+                }
+                checkedToolCalls.push({ id: tc.id, toolName: tc.name, input, allowed: true });
             }
+            // 执行工具，返回工具执行结果，视情况并行执行工具
+            // 按是否可并行收集连续的 tool call
+            const batchedToolCalls: { concurrent: boolean, toolCalls: typeof checkedToolCalls }[] = [];
+            for (const tc of checkedToolCalls) {
+                const isSafe = tc.allowed && CONCURRENCY_SAFE_TOOLS.has(tc.toolName);
+                if (isSafe && batchedToolCalls.length > 0 && batchedToolCalls.at(-1)?.concurrent) {
+                    batchedToolCalls.at(-1)?.toolCalls.push(tc);
+                } else {
+                    batchedToolCalls.push({ concurrent: isSafe, toolCalls: [tc] });
+                }
+            }
+            // 执行工具批次
+            if (!this.isSubAgent) ui.startSpinner("Function calling...");
+            let contextBreaked = false;
+            for (const batch of batchedToolCalls) {
+                if (contextBreaked || this.abortController.signal.aborted) break;
+                // 可并行执行
+                if (batch.concurrent) {
+                    const results = await Promise.all(
+                        batch.toolCalls.map(async tc => {
+                            const tr = await this.executeToolCall(tc.toolName, tc.input);
+                            return { tc, tr };
+                        })
+                    );
+                    // 添加工具调用结果到消息列表中
+                    for (const { tc, tr } of results) {
+                        const result = processToolResult(tc.toolName, tc.input, tr, this.loadedNestedClaudeMd);
+                        ui.printToolResult(tc.toolName, result);
+                        this.appendMessage({ id: tc.id, role: "tool", content: result, toolCallId: tc.id });
+                    }
+                } else {  // 串行执行工具
+                    for (const tc of batch.toolCalls) {
+                        if (!tc.allowed) {
+                            this.appendMessage({ id: tc.id, role: "tool", content: tc.result, toolCallId: tc.id });
+                            continue;
+                        }
+                        let result = await this.executeToolCall(tc.toolName, tc.input);
+                        result = processToolResult(tc.toolName, tc.input, result, this.loadedNestedClaudeMd);
+                        ui.printToolResult(tc.toolName, result);
+                        // /plan mode 下如果执行了 clear-and-execute，按需添加 userContextReminder
+                        if (this.contextCleared) {
+                            this.contextCleared = false;
+                            this.appendMessage({ 
+                                role: "user", 
+                                content: this.needUserContextReminder && this.userContextReminder 
+                                    ? `${this.userContextReminder}\n\n${prompt}`
+                                    : prompt
+                            });
+                            contextBreaked = true;
+                            break;
+                        }
+                        this.appendMessage({ id: tc.id, role: "tool", content: result, toolCallId: tc.id });
+                    }
+                }
+            }
+            this.contextCleared = false;
             if (!this.isSubAgent) ui.stopSpinner();
             // 处理 @langchain/deepseek 继承 @langchain/openai 流式工具结果回传丢失 reasoning_content 的问题
             if (this.isUsingDeepSeek && this.thinking) {
@@ -675,7 +753,69 @@ export class Agent {
         return { exceeded: false };
     }
 
-    togglePlanMode(): string { return "" }    
+    // 工具相关
+    async classifyToolCall(toolName: string, input: Record<string, any>): Promise<{ action: "allow" | "deny" | "confirm"; message?: string }> {
+        return { action: "confirm" };
+    }
+
+    /**
+     * 在需要人为确认执行命令时，终端中进行提示
+     * @param command 待确认的命令
+     * @returns 是否执行
+     */
+    private async confirmCommand(command: string): Promise<boolean> {
+        ui.printConfirmation(command);
+        // 使用外部传入的确认函数，可防止临时 readline.createInterface 关闭导致总 rl 关闭的 bug
+        if (this.confirmFn) return this.confirmFn(command);
+        // 降级为临时 readline
+        const rl = readline.createInterface({
+            input: process.stdin,
+            output: process.stdout,
+        });
+        return new Promise(resolve => {
+        rl.question(
+            "  Allow? (y/n): ", 
+            answer => {
+                rl.close();
+                resolve(answer.toLowerCase().startsWith("y"));
+            });
+        });
+    }
+
+    private async executeToolCall(
+        toolName: string,
+        input: Record<string, any>
+    ): Promise<string> {
+        if (toolName === "enter_plan_mode" || toolName === "exit_plan_mode") return await this.executePlanModeTool(toolName);
+        if (toolName === "agent") return this.executeAgentTool(input);
+        if (toolName === "skill") return this.executeSkillTool(input);
+        if (toolName === "schedule_wakeup") {
+            // 只有 /loop 模式下才有该工具
+            if (!this.scheduleWakeUpEnabled) return "schedule_wakeup is only available during /loop dynamic mode.";
+            return this.executeScheduleWakeup(input);
+        }
+        // MCP
+        if (this.mcpManager.isMcpTool(toolName)) return this.mcpManager.callTool(toolName, input);
+        return executeTool(toolName, input, this.readFileState);
+    }
+
+    togglePlanMode(): string { return "" }
+
+    executePlanModeTool(toolName: string): string {
+        return "";
+    }
+
+    executeAgentTool(input: Record<string, any>): string {
+        return "";
+    }
+
+    executeSkillTool(input: Record<string, any>): string {
+        return "";
+    }
+
+    executeScheduleWakeup(input: Record<string, any>): string {
+        return "";
+    }
 
     async runLoop(command: string) {}
 

@@ -155,6 +155,7 @@ function safeRealPath(path: string): string {
 }
 /**
  * 调用 read_file 时从文件所属目录向上至当前工作目录，加载未读取的 CLAUDE.md 文件，不包括当前工作目录
+ * 对于未读取的 CLAUDE.md 文件，只加载一次，防止污染上下文
  * 
  * @param filePath read_file 要读取的文件路径
  * @param visited 访问过的路径集合

@@ -2,9 +2,11 @@ import { dirname, join, resolve } from "node:path";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { glob } from "glob";
 import { execSync } from "node:child_process";
+import { homedir } from "node:os";
+import { randomUUID } from "node:crypto";
 import z from "zod";
 import { tool, type DynamicStructuredTool } from "@langchain/core/tools";
-import { homedir } from "node:os";
+import { loadNestedClaudeMd } from "./prompt.js";
 
 process.loadEnvFile("../.env");
 const WEB_API_KEY = process.env.TAVILY_API_KEY;
@@ -18,6 +20,7 @@ const GREP_SEARCH_TIMEOUT_MS = 10000;
 const RUN_SHELL_BUFFER = 5 * 1024 * 1024;
 const RUN_SHELL_TIMEOUT_MS = 30000;
 const MAX_TOOL_RESULT_CHARS = 50000;
+const MAX_TOOL_RESULT_SIZE_B = 30 * 1024;
 const READ_TOOLS = new Set(["read_file", "list_files", "grep_search", "web_search", "web_fetch"]);
 const EDIT_TOOLS = new Set(["write_file", "edit_file"]);
 // 线程安全的可并行工具
@@ -470,6 +473,70 @@ export const deferredTools: DynamicStructuredTool[] = [
 const activatedToolNames: Set<string> = new Set();
 for (const t of tools) activatedToolNames.add(t.name);
 
+/**
+ * 工具结果过长时，保留头尾并截断中间部分输出
+ * @param result 工具调用结果
+ * @returns 按 MAX_TOOL_RESULT_CHARS 中部截断的工具调用结果
+ */
+function truncateToolResult(result: string): string {
+    if (result.length > MAX_TOOL_RESULT_CHARS) {
+        const keepCnt = Math.floor((MAX_TOOL_RESULT_CHARS - 60) / 2);
+        result = (
+            result.slice(0, keepCnt) + 
+            "\n\n[... truncated " + 
+            (result.length - keepCnt * 2) + 
+            " chars ...]\n\n" + 
+            result.slice(-keepCnt)
+        );
+    }
+    return result;
+}
+
+/**
+ * 将较大的工具调用结果写入文件进行持久化
+ * @param toolName 工具名称
+ * @param result 工具调用结果
+ * @returns 截断的工具调用结果
+ */
+function persistToolResult(toolName: string, result: string): string {
+    if (Buffer.byteLength(result) <= MAX_TOOL_RESULT_SIZE_B) return result;
+
+    const dir = join(homedir(), ".mini-claude", "tool-results");
+    mkdirSync(dir, { recursive: true });
+    // 时间戳加 uuid 防止并行执行的工具结果相互覆盖
+    const filename = `${Date.now()}-${randomUUID()}-${toolName}.txt`;
+    const filepath = join(dir, filename);
+    writeFileSync(filepath, result);
+
+    const lines = result.split("\n");
+    const preview = lines.slice(0, 200).join("\n");
+    const sizeKB = (Buffer.byteLength(result) / 1024).toFixed(1);
+    // 持久化后截断
+    return truncateToolResult(`[Result too large (${sizeKB} KB, ${lines.length} lines). Full output saved to ${filepath}. You can use read_file to see the full result.]\n\nPreview (first 200 lines):\n${preview}`);
+}
+
+/**
+ * 处理工具调用结果
+ * @param toolName 工具名称
+ * @param input 工具输入
+ * @param toolResult 工具调用结果
+ * @param loadedNestedClaudeMd 加载过的 CLAUDE.md 文件路径集合
+ * @returns 处理后的工具调用结果
+ */
+export function processToolResult(
+    toolName: string,
+    input: Record<string, any>,
+    toolResult: string,
+    loadedNestedClaudeMd: Set<string> = new Set()
+): string {
+    const result = persistToolResult(toolName, toolResult);
+    if (toolName === "read_file" && !toolResult.startsWith("Error") && typeof input.filePath === "string") {
+        const nested = loadNestedClaudeMd(input.filePath, loadedNestedClaudeMd);
+        if (nested) return `${result}\n\n${nested}`;
+    }
+    return result;
+}
+
 export function getTools(): DynamicStructuredTool[] {
     return tools.concat(deferredTools.filter(t => activatedToolNames.has(t.name)));
 };
@@ -543,19 +610,7 @@ export async function executeTool(
         default: result = `Error: unknown tool named ${name}.`;
     }
 
-    // 工具结果过长时，保留头尾并截断中间部分输出
-    if (result.length > MAX_TOOL_RESULT_CHARS) {
-        const keepCnt = Math.floor((MAX_TOOL_RESULT_CHARS - 60) / 2);
-        result = (
-            result.slice(0, keepCnt) + 
-            "\n\n[... truncated " + 
-            (result.length - keepCnt * 2) + 
-            " chars ...]\n\n" + 
-            result.slice(-keepCnt)
-        );
-    }
-    
-    return result;
+    return truncateToolResult(result);
 }
 
 // 用户规则与工具权限
