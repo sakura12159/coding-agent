@@ -10,6 +10,7 @@ export interface SessionMetaData {
     startedAt: string;
     updatedAt: string;
     messageCount: number;
+    tokenCount: number;
 }
 
 export interface SessionData {
@@ -94,6 +95,6 @@ export function listSessions(): SessionMetaData[] {
 
 export function getLatestSessionId(): string | null {
     const sessions = listSessions();
-    const sortedSessions = sessions.sort((a, b) => new Date(a.updatedAt).getTime() - new Date(b.updatedAt).getTime());
+    const sortedSessions = sessions.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
     return sortedSessions.length === 0 ? null : sortedSessions[0]!.id;
 }

@@ -1,6 +1,6 @@
 export class McpManager{
     isMcpTool(toolName: string): boolean {
-        return true;
+        return false;
     }
 
     callTool(toolName: string, input: Record<string, any>): string {

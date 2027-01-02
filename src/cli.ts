@@ -43,7 +43,7 @@ function parseArgs(): ParsedArgs {
             case "-mp":                 modelProvider = args[++i] as ModelProvider; break;
             case "--resume":
                 resume = true;
-                if (!args[i + 1].startsWith("-")) sessionId = args[++i];
+                if (i < args.length - 1 && !args[i + 1].startsWith("-")) sessionId = args[++i];
                 break;
             case "--max-turns":
                 const mt = parseInt(args[++i], 10);
@@ -167,7 +167,7 @@ async function runRepl(agent: Agent) {
 
         isBusy = false;
         printUserPrompt();
-        rl.once("line", async (line) => {
+        rl.once("line", async line => {
             isBusy = true;
             sigIntCount = 0;
             const input = line.trim();
@@ -252,15 +252,16 @@ async function runRepl(agent: Agent) {
             }
             
             // 未匹配到的输入
-            try {
-                await agent.chat(input);
-            } catch (e: any) {
-                if (e.name === "AbortError" || e.message?.includes("aborted")) {
-                    // 由中断处理负责
-                } else {
-                    printError(e.message);
-                }
-            }
+            // try {
+            //     await agent.chat(input);
+            // } catch (e: any) {
+            //     if (e.name === "AbortError" || e.message?.includes("aborted")) {
+            //         // 由中断处理负责
+            //     } else {
+            //         printError(e.message);
+            //     }
+            // }
+            await agent.chat(input);
             askQuestion();
         });
     }
@@ -269,7 +270,7 @@ async function runRepl(agent: Agent) {
     let sigIntCount = 0;
     process.on("SIGINT", () => {
         agent.stopLoop();
-        agent.stopLoop();
+        agent.stopGoal();
         if (agent.isProcessing) {
             agent.abort();
             console.log("\n  (interrupted)");
@@ -293,23 +294,10 @@ async function runRepl(agent: Agent) {
 async function main() {
     const args = parseArgs();
 
-    let apiKey: string | null = null;
-    if (args.modelProvider === "anthropic" && process.env.ANTHROPIC_API_KEY) {
-        apiKey = process.env.ANTHROPIC_API_KEY;
-    } else if (args.modelProvider === "deepseek" && process.env.DEEPSEEK_API_KEY) {
-        apiKey = process.env.DEEPSEEK_API_KEY;
-    } else if (args.modelProvider === "openai" && process.env.OPENAI_API_KEY) {
-        apiKey = process.env.OPENAI_API_KEY;
-    } else {
-        printError(`Environment variable ${args.modelProvider?.toUpperCase()}_API_KEY is required.`);
-        process.exit(1);
-    }
-
     const options: AgentOptions = {
         permissionMode: args.permissionMode,
         modelName: args.modelName,
         modelProvider: args.modelProvider,
-        apiKey,
         thinking: args.thinking,
         reasoningEffort: args.reasoningEffort,
         resume: args.resume,

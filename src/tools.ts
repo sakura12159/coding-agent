@@ -1,6 +1,6 @@
+import { glob } from "glob";
 import { dirname, join, resolve } from "node:path";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { glob } from "glob";
 import { execSync } from "node:child_process";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
@@ -9,7 +9,8 @@ import { tool, type DynamicStructuredTool } from "@langchain/core/tools";
 import { loadNestedClaudeMd } from "./prompt.js";
 
 process.loadEnvFile("../.env");
-const WEB_API_KEY = process.env.TAVILY_API_KEY;
+const WEB_SEARCH_API_KEY = process.env.TAVILY_API_KEY;
+const WEB_FETCH_API_KEY = process.env.TAVILY_API_KEY;
 
 const IS_WIN = process.platform === "win32";
 
@@ -71,89 +72,97 @@ interface PermissionRules {
     deny: ParsedRule[];
 }
 
+const readFileSchema = z.object({
+    filePath: z.string().describe("The path to the file to read.")
+});
 const readFile = tool(
     (input: { filePath: string }): string => {
         try {
-            const content = readFileSync(input.filePath, "utf-8");
+            const validated = readFileSchema.parse(input);
+            const content = readFileSync(validated.filePath, "utf-8");
             const res = content
                 .split("\n")
                 .map((line, i) => `${String(i + 1).padStart(4)} | ${line}`)
                 .join("\n");
             return res;
         } catch (e: any) {
-            return `Error: reading file ${input.filePath} failed for ${e.message}.`;
+            if (e instanceof z.ZodError) return `Error: reading file failed (${e.message}).`;
+            return `Error: reading file (${input.filePath}) failed (${e.message}).`;
         }
     },
     {
         name: "read_file",
         description: "Read the content of a file. Returns the file content with line numbers.",
-        schema: z.object(
-            {
-                filePath: z.string().describe("The path to the file to read.")
-            }
-        )
+        schema: readFileSchema
     }
 );
 
+const editFileSchema = z.object({
+    filePath: z.string().describe("The path to the file to edit."),
+    oldContent: z.string().describe("The old string to find and replace."),
+    newContent: z.string().describe("The new string to replace with.")
+});
 const editFile = tool(
     (input: { filePath: string, oldContent: string, newContent: string }): string => {
         try {
-            const content = readFileSync(input.filePath, "utf-8");
-            const splittedContent = content.split(input.oldContent);
+            const validated = editFileSchema.parse(input);
+            const content = readFileSync(validated.filePath, "utf-8");
+            const splittedContent = content.split(validated.oldContent);
             const count = splittedContent.length - 1;
-            if (count === 0) return `Error: no old string found in ${input.filePath}.`;
-            if (count > 1) return `Error: ${count} old string found in ${input.filePath}, which must be unique.`
+            if (count === 0) return `Error: no old string found in ${validated.filePath}.`;
+            if (count > 1) return `Error: ${count} old string found in ${validated.filePath}, which must be unique.`
 
-            const newContent = splittedContent.join(input.newContent);
-            writeFileSync(input.filePath, newContent, "utf-8");
-            return `Successfully edited ${input.filePath}`;
+            const newContent = splittedContent.join(validated.newContent);
+            writeFileSync(validated.filePath, newContent, "utf-8");
+            return `Successfully edited ${validated.filePath}`;
         } catch (e: any) {
-            return `Error: editing file ${input.filePath} failed for ${e.message}.`;
+            if (e instanceof z.ZodError) return `Error: editing file failed (${e.message}).`;
+            return `Error: editing file ${input.filePath} failed (${e.message}).`;
         }
     }, 
     {
         name: "edit_file",
         description: "Edit a file by replacing old content with new content. The old content must exist and match exactly.",
-        schema: z.object(
-            {
-                filePath: z.string().describe("The path to the file to edit."),
-                oldContent: z.string().describe("The old string to find and replace."),
-                newContent: z.string().describe("The new string to replace with.")
-            }
-        )
+        schema: editFileSchema
     }
 );
 
+const writeFileSchema = z.object({
+    filePath: z.string().describe("The path to the file to write."),
+    content: z.string().describe("The content to write to the file.")
+});
 const writeFile = tool(
     (input: { filePath: string, content: string }): string => {
         try {
-            const dir = dirname(input.filePath);
+            const validated = writeFileSchema.parse(input);
+            const dir = dirname(validated.filePath);
             if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-            writeFileSync(input.filePath, input.content, "utf-8");
-            return `Successfully wrote file ${input.filePath}`;
+            writeFileSync(validated.filePath, validated.content, "utf-8");
+            return `Successfully wrote file ${validated.filePath}`;
         } catch (e: any) {
-            return `Error: writing file ${input.filePath} failed for ${e.message}.`;
+            if (e instanceof z.ZodError) return `Error: writing file failed (${e.message}).`;
+            return `Error: writing file ${input.filePath} failed (${e.message}).`;
         }
     },
     {
         name: "write_file",
         description: "Write content to a file. Creates the file if it doesn\"t exist, otherwise overwrites it.",
-        schema: z.object(
-            {
-                filePath: z.string().describe("The path to the file to write."),
-                content: z.string().describe("The content to write to the file.")
-            }
-        )
+        schema: writeFileSchema
     }
 );
 
+const listFileSchema = z.object({
+    pattern: z.string().describe("Glob pattern to match files."),
+    path: z.string().optional().describe("Base directory, default to cwd.")
+});
 const listFiles = tool(
     async (input: { pattern: string, path?: string }): Promise<string> => {
         try {
+            const validated = listFileSchema.parse(input);
             const files = await glob(
-                input.pattern,
+                validated.pattern,
                 {
-                    cwd: input.path ?? process.cwd(),
+                    cwd: validated.path ?? process.cwd(),
                     nodir: true,
                     ignore: ["node_modules/**", ".git/**"],
                 }
@@ -162,254 +171,265 @@ const listFiles = tool(
             return files.slice(0, LIST_FILES_NUM).join("\n") + 
                 (files.length > LIST_FILES_NUM ? `\n... and ${files.length - LIST_FILES_NUM} more matches.` : "");  // 限制上下文长度
         } catch (e: any) {
-            return `Error: list files with pattern ${input.pattern} failed for ${e.message}.`;
+            if (e instanceof z.ZodError) return `Error: listing files failed (${e.message}).`;
+            return `Error: listing files with pattern ${input.pattern} failed (${e.message}).`;
         };
     },
     {
         name: "list_files",
         description: "List files matching a glob pattern (e.g. '**/*.ts').",
-        schema: z.object(
-            {
-                pattern: z.string().describe("Glob pattern to match files."),
-                path: z.string().optional().describe("Base directory, default to cwd.")
-            }
-        )
+        schema: listFileSchema
     }
 );
 
+const grepSearchSchema = z.object({
+    pattern: z.string().describe("The regex pattern to search for."),
+    path: z.string().optional().describe("Directory or file to search in, default to current directory."),
+    include: z.string().optional().describe("File glob pattern to include (e.g., '*.ts', '*.py'), default to none.")
+});
 const grepSearch = tool(
     (input: { pattern: string, path?: string, include?: string }): string => {
-        if (!IS_WIN) {  // linux/macOS or windows with git
-            try {
-                const args = ["--color=never", "--line-number", "-r"];  // 禁用颜色，启用行号
-                if (input.include !== undefined) args.push(`--include=${input.include}`);
-                args.push(input.pattern);
-                args.push(input.path ?? ".");
+        try { 
+            const validated = grepSearchSchema.parse(input);
+            if (!IS_WIN) {  // linux/macOS or windows with git
+                try {
+                    const args = ["--color=never", "--line-number", "-r"];  // 禁用颜色，启用行号
+                    if (validated.include !== undefined) args.push(`--include=${validated.include}`);
+                    args.push(validated.pattern);
+                    args.push(validated.path ?? ".");
 
-                const res = execSync(
-                    `grep ${args.join(" ")}`,
-                    {
-                        encoding: "utf-8",
-                        maxBuffer: GREP_SEARCH_BUFFER,
-                        timeout: GREP_SEARCH_TIMEOUT_MS
+                    const res = execSync(
+                        `grep ${args.join(" ")}`,
+                        {
+                            encoding: "utf-8",
+                            maxBuffer: GREP_SEARCH_BUFFER,
+                            timeout: GREP_SEARCH_TIMEOUT_MS
+                        }
+                    );
+                    const matches = res.split("\n").filter(Boolean);
+                    return matches.slice(0, GREP_SEARCH_NUM).join("\n") + 
+                        (matches.length > GREP_SEARCH_NUM ? `\n... and ${matches.length - GREP_SEARCH_NUM} more matches.` : "");
+                } catch (e: any) {
+                    if (e.status === 1) return "No matched found.";
+                    return `Error: grep search with pattern ${validated.pattern} failed (${e.message}).`;
+                }
+            } else {  // windows
+                let patternRe: RegExp;
+                try {
+                    patternRe = new RegExp(validated.pattern);
+                } catch (e: any) {
+                    return `Error: grep search with invalid regex pattern failed (${e.message}).`;
+                }
+
+                const includeRe = validated.include ? new RegExp(validated.include.replace(/\*/g, ".*").replace(/\?/g, ".")) : null;
+                const matches: string[] = [];
+                
+                function read(directory: string): void {
+                    let entries: string[];
+                    try { entries = readdirSync(directory); } catch { return; }
+                    for (const entry of entries) {
+                        if (entry.startsWith(".") || entry === "node_modules") continue;
+                        const fullDir = join(directory, entry);
+
+                        let st;
+                        try { st = statSync(fullDir); } catch { continue; }
+                        if (st.isDirectory()) { read(fullDir); continue; } // 递归子路径
+                        if (includeRe && !includeRe.test(entry)) continue;
+
+                        // 读取文件内容
+                        try {
+                            const lines = readFileSync(fullDir, "utf-8").split("\n");
+                            for (const [i, line] of lines.entries()) {
+                                if (patternRe.test(line)) matches.push(`${fullDir}:${i + 1}:${lines[i]}`);
+                            }
+                        } catch {}
                     }
-                );
-                const matches = res.split("\n").filter(Boolean);
+                }
+
+                read(validated.path || ".");
+
+                if (matches.length === 0) return "No matched found.";
                 return matches.slice(0, GREP_SEARCH_NUM).join("\n") + 
                     (matches.length > GREP_SEARCH_NUM ? `\n... and ${matches.length - GREP_SEARCH_NUM} more matches.` : "");
-            } catch (e: any) {
-                if (e.status === 1) return "No matched found.";
-                return `Error: grep search with pattern ${input.pattern} failed for ${e.message}.`;
             }
-        } else {  // windows
-            let patternRe: RegExp;
-            try {
-                patternRe = new RegExp(input.pattern);
-            } catch (e: any) {
-                return `Error: grep search with invalid regex pattern failed for ${e.message}.`;
-            }
-
-            const includeRe = input.include ? new RegExp(input.include.replace(/\*/g, ".*").replace(/\?/g, ".")) : null;
-            const matches: string[] = [];
-            
-            function read(directory: string): void {
-                let entries: string[];
-                try { entries = readdirSync(directory); } catch { return; }
-                for (const entry of entries) {
-                    if (entry.startsWith(".") || entry === "node_modules") continue;
-                    const fullDir = join(directory, entry);
-
-                    let st;
-                    try { st = statSync(fullDir); } catch { continue; }
-                    if (st.isDirectory()) { read(fullDir); continue; } // 递归子路径
-                    if (includeRe && !includeRe.test(entry)) continue;
-
-                    // 读取文件内容
-                    try {
-                        const lines = readFileSync(fullDir, "utf-8").split("\n");
-                        for (const [i, line] of lines.entries()) {
-                            if (patternRe.test(line)) matches.push(`${fullDir}:${i + 1}:${lines[i]}`);
-                        }
-                    } catch {}
-                }
-            }
-
-            read(input.path || ".");
-
-            if (matches.length === 0) return "No matched found.";
-            return matches.slice(0, GREP_SEARCH_NUM).join("\n") + 
-                (matches.length > GREP_SEARCH_NUM ? `\n... and ${matches.length - GREP_SEARCH_NUM} more matches.` : "");
+        }
+        catch (e: any) {
+            if (e instanceof z.ZodError) return `Error: greping search failed (${e.message}).`;
+            return `Error: greping search with pattern ${input.pattern} failed (${e.message}).`;
         }
     },
     {
         name: "grep_search",
         description: "Search for a pattern in files. Returns matching lines with file path and line number.",
-        schema: z.object(
-            {
-                pattern: z.string().describe("The regex pattern to search for."),
-                path: z.string().optional().describe("Directory or file to search in, default to current directory."),
-                include: z.string().optional().describe("File glob pattern to include (e.g., '*.ts', '*.py'), default to none.")
-            }
-        )
+        schema: grepSearchSchema
     }
 );
 
+const runShellSchema = z.object({
+    command: z.string().describe("The shell command to execute."),
+    timeout: z.number().optional().describe("Timeout in milliseconds, default to 30000.")
+});
 const runShell = tool(
     (input: { command: string, timeout?: number }): string => {
         try {
+            const validated = runShellSchema.parse(input);
             const res = execSync(
-                input.command,
+                validated.command,
                 {
                     encoding: "utf-8",
                     maxBuffer: RUN_SHELL_BUFFER,
-                    timeout: input.timeout ?? RUN_SHELL_TIMEOUT_MS,
+                    timeout: validated.timeout ?? RUN_SHELL_TIMEOUT_MS,
                     stdio: ["pipe", "pipe", "pipe"],
                     shell: IS_WIN ? "powershell.exe" : "/bin/sh"
                 }
             )
-            return `Successfully ran shell command with ${res || "no output"}.`;
+            return res || "No output";
         } catch (e: any) {
+            if (e instanceof z.ZodError) return `Error: running shell failed (${e.message}).`;
             const stderr = e.stderr ? `\nStderr: ${e.stderr}.` : "";
             const stdout = e.stdout ? `\nStdout: ${e.stdout}.` : "";
-            return `Error: run shell failed (exit code ${e.status})${stdout}${stderr}`
+            return `Error: run shell with command ${input.command} failed (exit code ${e.status})${stdout}${stderr}`
         }
     },
     {
         name: "run_shell",
         description: "Execute a shell command and return its output. Use this for running tests, installing packages, git operations, etc.",
-        schema: z.object(
-            {
-                command: z.string().describe("The shell command to execute."),
-                timeout: z.number().optional().describe("Timeout in milliseconds, default to 30000.")
-            }
-        )
+        schema: runShellSchema
     }
-)
+);
 
+const webSearchSchema = z.object({
+    query: z.string().describe("The searching keyword.")
+});
 const webSearch = tool(
     async (input: { query: string }): Promise<string> => {
         try {
-            if (WEB_API_KEY === undefined) return "Error: web api key not found.";
+            if (WEB_SEARCH_API_KEY === undefined) return "Error: WEB_SEARCH_API_KEY is undefined.";
 
-            const { tavily } = await import("@tavily/core");
-            const client = tavily({ apiKey: WEB_API_KEY });
-            const response = await client.search(
-                input.query, 
-                {
-                    searchDepth: "basic",
-                    maxResults: 10,
-                    includeAnswer: true,
-                    includePublishedDate: true
-                }
-            );
-
-            const res: { summary: string, results: SearchResult[] } = {
-                summary: response.answer ?? "No summary.", 
-                results: []
-            };
-            for (const result of response.results) {
-                res.results.push(
+            const validated = webSearchSchema.parse(input);
+            if (WEB_SEARCH_API_KEY.startsWith("tvly-")) {
+                const { tavily } = await import("@tavily/core");
+                const client = tavily({ apiKey: WEB_SEARCH_API_KEY });
+                const response = await client.search(
+                    validated.query, 
                     {
-                        title: result.title,
-                        url: result.url,
-                        content: result.content,
-                        publishedDate: result.publishedDate ?? "No exact date."
+                        searchDepth: "basic",
+                        maxResults: 10,
+                        includeAnswer: true,
+                        includePublishedDate: true
                     }
                 );
-            };
-            return JSON.stringify(res);
+
+                const res: { summary: string, results: SearchResult[] } = {
+                    summary: response.answer ?? "No summary.", 
+                    results: []
+                };
+                for (const result of response.results) {
+                    res.results.push(
+                        {
+                            title: result.title,
+                            url: result.url,
+                            content: result.content,
+                            publishedDate: result.publishedDate ?? "No exact date."
+                        }
+                    );
+                };
+                return JSON.stringify(res);
+            } else {
+                return "Error: invalid WEB_SEARCH_API_KEY.";
+            }
         } catch (e: any) {
-            return `Error: web search failed for ${e.message}.`;
+            if (e instanceof z.ZodError) return `Error: web searching failed (${e.message}).`;
+            return `Error: web searching with query ${input.query} failed (${e.message}).`;
         }
     },
     {
         name: "web_search",
         description: "Search on the web. Returns a brief summary and detailed results as text.",
-        schema: z.object(
-            {
-                query: z.string().describe("The searching keyword.")
-            }
-        )
+        schema: webSearchSchema
     }
 );
 
+const webFetchSchema = z.object({
+    urls: z.array(z.string()).describe("The URLs to fetch, up to 20 urls per fetch."),
+    query: z.string().optional().describe("The keyword for reranking fetched results, defaults to none.")
+});
 const webFetch = tool(
     async (input: { urls: string[], query?: string }): Promise<string> => {
         try {
-            if (WEB_API_KEY === undefined) return "Error: web api key not found.";
+            if (WEB_FETCH_API_KEY === undefined) return "Error: WEB_FETCH_API_KEY is undefined.";
 
-            const { tavily } = await import("@tavily/core");
-            const client = tavily({ apiKey: WEB_API_KEY });
-            const response = await client.extract(
-                input.urls,
-                {
-                    extractDepth: "basic",
-                    format: "markdown",
-                    ...(input.query !== undefined && { query: input.query })
+            const validated = webFetchSchema.parse(input);
+            if (WEB_FETCH_API_KEY.startsWith("tvly-")) {
+                const { tavily } = await import("@tavily/core");
+                const client = tavily({ apiKey: WEB_FETCH_API_KEY });
+                const response = await client.extract(
+                    validated.urls,
+                    {
+                        extractDepth: "basic",
+                        format: "markdown",
+                        ...(validated.query !== undefined && { query: validated.query })
+                    }
+                )
+                const res: FetchResult[] = [];
+                for (const result of response.results) {
+                    res.push(
+                        {
+                            url: result.url,
+                            content: result.rawContent
+                        }
+                    )
                 }
-            )
-            const res: FetchResult[] = [];
-            for (const result of response.results) {
-                res.push(
-                    {
-                        url: result.url,
-                        content: result.rawContent
-                    }
-                )
+                for (const result of response.failedResults) {
+                    res.push(
+                        {
+                            url: result.url,
+                            content: `Error (${result.error})`
+                        }
+                    )
+                }
+                return JSON.stringify(res);
+            } else {
+                return "Error: invalid WEB_FETCH_API_KEY.";
             }
-            for (const result of response.failedResults) {
-                res.push(
-                    {
-                        url: result.url,
-                        content: `Error (${result.error})`
-                    }
-                )
-            }
-            return JSON.stringify(res);
         } catch (e: any) {
-            return `Error: web fetch failed for ${e.message}`;
+            if (e instanceof z.ZodError) return `Error: web fetching failed for ${e.message}`;
+            return `Error: web fetching with url(s): ${input.urls.join("\n")} failed for ${e.message}`;
         }
     },
     {
         name: "web_fetch",
         description: "Fetch a or multiple URLs. Returns the content.",
-        schema: z.object(
-            {
-                urls: z.array(z.string()).describe("The URLs to fetch, up to 20 urls per fetch."),
-                query: z.string().optional().describe("The keyword for reranking fetched results, defaults to none.")
-            }
-        )
+        schema: webFetchSchema
     }
 );
 
+const skillSchema = z.object({
+    skillName: z.string().describe("The name of the skill to invoke"),
+    args: z.string().optional().describe("Optional arguments to pass to the skill")
+});
 const skill = tool(
     (input: { skillName: string, args?: string }) => {
     },
     {
         name: "skill",
         description: "Invoke a registered skill by name. Skills are prompt templates loaded from .mini-claude/skills/. Returns the skill's resolved prompt to follow.",
-        schema: z.object(
-            {
-                skillName: z.string().describe("The name of the skill to invoke"),
-                args: z.string().optional().describe("Optional arguments to pass to the skill")
-            }
-        )
+        schema: skillSchema
     }
 );
 
+const agentSchema = z.object({
+    description: z.string().describe("Short (3-5 word) description of the sub-agent's task"),
+    prompt: z.string().describe("Detailed task instructions for the sub-agent"),
+    type: z.enum(["explore", "plan", "general"]).optional().default("general").describe("Agent type: explore (read-only), plan (planning), general (full tools). Default: general")
+});
 const agent = tool(
-    (input: {  }) => {
+    (input: { description: string, prompt: string, type?: "explore" | "plan" | "general" }) => {
     },
     {
         name: "agent",
         description: "Launch a sub-agent to handle a task autonomously. Sub-agents have isolated context and return their result. Types: 'explore' (read-only, fast search), 'plan' (read-only, structured planning), 'general' (full tools).",
-        schema: z.object(
-            {
-                description: z.string().describe("Short (3-5 word) description of the sub-agent's task"),
-                prompt: z.string().describe("Detailed task instructions for the sub-agent"),
-                type: z.enum(["explore", "plan", "general"]).optional().default("general").describe("Agent type: explore (read-only), plan (planning), general (full tools). Default: general")
-            }
-        )
+        schema: agentSchema
     }
 );
 
@@ -433,23 +453,28 @@ const exitPlanMode = tool(
     }
 );
 
+const toolSearchSchema = z.object({
+    query: z.string().describe("Tool name or keywords for searching.")
+});
 const toolSearch = tool(
     (input: { query: string }) => {
-        const query = input.query.toLowerCase();
-        const matchingTools = deferredTools.filter(t => t.name.toLowerCase().includes(query) || t.description.toLowerCase().includes(query));
+        try {
+            const validated = toolSearchSchema.parse(input);
+            const query = validated.query.toLowerCase();
+            const matchingTools = deferredTools.filter(t => t.name.toLowerCase().includes(query) || t.description.toLowerCase().includes(query));
 
-        if (matchingTools.length === 0) return "No matching deferred tools found."
-        for (const t of matchingTools) activatedToolNames.add(t.name);
-        return `Matching tools found: ${JSON.stringify(matchingTools.map(t => t.name).join(", "))}`;
+            if (matchingTools.length === 0) return "Error: no matching tools."
+            for (const t of matchingTools) activatedToolNames.add(t.name);
+            return JSON.stringify(matchingTools.map(t => t.name).join(", "));
+        } catch (e: any) {
+            if (e instanceof z.ZodError) return `Error: tool searching failed (${e.message}).`;
+            return `Error: tool searching with query ${input.query} failed (${e.message}).`
+        }
     },
     {
         name: "tool_search",
         description: "Search for available tools by name or keyword. Returns tool names for matching deferred tools.",
-        schema: z.object(
-            {
-                query: z.string().describe("Tool name or keywords for searching.")
-            }
-        )
+        schema: toolSearchSchema
     }
 );
 
@@ -554,7 +579,6 @@ export async function executeTool(
     readFileState?: Map<string, number>
 ): Promise<string> {
     let result: string;
-
     switch (name) {
         case "read_file": {
             result = await readFile.invoke(input as { filePath: string });
@@ -768,12 +792,12 @@ export function checkPermission(
     if (toolName === "run_shell" && isDangerous(input.command)) {
         needsConfirm = true;
         confirmMessage = input.command;
-    } else if (toolName === "write_file" && !existsSync(input.file_path)) {
+    } else if (toolName === "write_file" && !existsSync(input.filePath)) {
         needsConfirm = true;
         confirmMessage = `write new file: ${input.file_path}`;
-    } else if (toolName === "edit_file" && !existsSync(input.file_path)) {
+    } else if (toolName === "edit_file" && !existsSync(input.filePath)) {
         needsConfirm = true;
-        confirmMessage = `edit non-existent file: ${input.file_path}`;
+        confirmMessage = `edit non-existent file: ${input.filePath}`;
     }
     if (needsConfirm) {
         // dontAsk mode 下自动 deny 需要用户 confirm 的情况

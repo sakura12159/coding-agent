@@ -1,4 +1,4 @@
-import readline from "node:readline/promises";
+import * as readline from "node:readline";
 import chalk from "chalk";
 import stringWidth from "string-width";
 import sliceAnsi from 'slice-ansi';
@@ -164,7 +164,7 @@ export function printWelcome() {
 }
 
 export function printUserPrompt() {
-    process.stdout.write(chalk.bold.green("Query: "));
+    process.stdout.write("> ");
 }
 
 /**
@@ -238,7 +238,7 @@ export function printInfo(message: string) {
 }
 
 export function printRetry(attempt: number, max: number, reason: string) {
-    printText(chalk.yellow(`\n  ↻ Retry ${attempt}/${max}: ${reason}`), true);
+    printText(chalk.yellow(`\n  ↻ Retry ${attempt}/${max} (${reason}).`), true);
 }
 
 export function printConfirmation(command: string) {
@@ -251,13 +251,12 @@ export function printSpentTokens(
     inputTokens: number, 
     outputTokens: number, 
     cacheHitInputTokens: number = 0,
-    cacheMissInputTokens: number = 0
+    cacheMissInputTokens: number = 0,
+    totalTokens: number = 0
 ) {
     const cacheStr = cacheHitInputTokens ? `, ${cacheHitInputTokens} cached` : "";
     console.log(
-        chalk.gray(
-        `\n  Tokens: ${inputTokens} in / ${outputTokens} out${cacheStr}`
-        )
+        chalk.gray(`\n  Tokens: ${inputTokens} in / ${outputTokens} out${cacheStr}\n  Total tokens: ${totalTokens}`)
     );
 }
 

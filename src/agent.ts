@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { homedir } from "node:os";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import * as readline from "node:readline";
 import chalk from "chalk";
@@ -55,7 +55,6 @@ export interface AgentOptions {
     permissionMode?: PermissionMode;
     modelName?: string;
     modelProvider?: ModelProvider;
-    apiKey?: string;
     thinking?: boolean;
     reasoningEffort?: ReasoningEffort;
     resume?: boolean;
@@ -106,6 +105,7 @@ export class Agent {
     private totalOutputTokens: number = 0;
     private totalCacheHitInputTokens: number = 0;
     private totalCacheMissInputTokens: number = 0;
+    private totalTokens: number = 0;
     private lastInputTokens: number = 0;
     private currentTurns: number = 0;
     private maxTurns?: number;
@@ -163,7 +163,7 @@ export class Agent {
         this.permissionMode = options.permissionMode || "default";
         this.modelName = options.modelName || "deepseek-flash";
         this.modelProvider = options.modelProvider || "deepseek";
-        this.thinking = options.thinking || false;
+        this.thinking = options.thinking || true;
         this.reasoningEffort = options.reasoningEffort || "high";
         // 会话恢复或新建会话
         if (options.resume && !options.sessionId) {  // 继续上一个或指定会话
@@ -175,10 +175,11 @@ export class Agent {
             this.sessionId = randomUUID();
             this.sessionStartedAt = new Date().toISOString();
         } else { 
-            const startedAt = loadSessionMetaData(options.sessionId)?.startedAt;
-            if (startedAt) {
+            const metaData = loadSessionMetaData(options.sessionId);
+            if (metaData) {
                 this.sessionId = options.sessionId;
-                this.sessionStartedAt = startedAt;
+                this.sessionStartedAt = metaData.startedAt;
+                this.totalTokens = metaData.tokenCount;
                 this.restoreSession();  // 加载会话内容
             } else {  // 没有该会话 id 对应的会话历史
                 ui.printInfo(`Session ${options.sessionId} history not found, new session is started.`);
@@ -189,7 +190,7 @@ export class Agent {
         this.maxTurns = options.maxTurns;
         this.confirmFn = options.confirmFn;
         // 初始化 langchain 模型
-        this.model = this.initModel(options.apiKey);
+        this.model = this.initModel();
         // 工具
         this.tools = getTools();
         // 提示词
@@ -246,12 +247,10 @@ export class Agent {
 
     private confirmFn?: ((message: string) => Promise<boolean>);
 
-    private planApprovalFn?: (
-        (plan: string) => Promise<{
-            choice: "clear-and-execute" | "execute" | "manual-execute" | "keep-planning";
-            feedback?: string;
-        }>
-    );
+    private planApprovalFn?: ((plan: string) => Promise<{
+        choice: "clear-and-execute" | "execute" | "manual-execute" | "keep-planning";
+        feedback?: string;
+    }>);
 
     setConfirmFn(fn: (message: string) => Promise<boolean>): void {
         this.confirmFn = fn;
@@ -266,12 +265,30 @@ export class Agent {
 
     // model
     /**
+     * 解析环境中的 api key
+     */
+    private resolveApiKey(): string {
+        let apiKey: string;
+        if (this.modelProvider === "anthropic" && process.env.ANTHROPIC_API_KEY) {
+            apiKey = process.env.ANTHROPIC_API_KEY;
+        } else if (this.modelProvider === "deepseek" && process.env.DEEPSEEK_API_KEY) {
+            apiKey = process.env.DEEPSEEK_API_KEY;
+        } else if (this.modelProvider === "openai" && process.env.OPENAI_API_KEY) {
+            apiKey = process.env.OPENAI_API_KEY;
+        } else {
+            ui.printError(`Environment variable ${this.modelProvider?.toUpperCase()}_API_KEY is required.`);
+            process.exit(1);
+        }
+        return apiKey;
+    }
+    /**
      * 初始化模型
      * @param apiKey 与 modelProvider 对应的环境变量中的 apikey
      * @returns langchain model
      */
-    private initModel(apiKey?: string): ChatDeepSeek | ChatAnthropic | ChatOpenAI | undefined {
+    private initModel(): Model | undefined {
         let model = undefined;
+        const apiKey = this.resolveApiKey();
         switch (this.modelProvider) {
             case "deepseek":
                 model = new ChatDeepSeek({
@@ -312,49 +329,7 @@ export class Agent {
         return join(dir, `plan-${this.sessionId}.md`);
     }
     
-    // 会话历史恢复
-    private messageToSessionData(message: Message): SessionData | null {
-        const data: SessionData = {
-            id: randomUUID(),
-            role: "user",
-            content: message.content,
-            extra: {},
-            metadata: {
-                model: this.modelName,
-                createdAt: new Date().toISOString()
-            }
-        }
-        if (message instanceof HumanMessage) {
-            data.role = "user";
-        } else if (message instanceof AIMessage) {
-            data.role = "assistant";
-            if (message.tool_calls) data.extra.toolCalls = message.tool_calls;
-        } else if (message instanceof ToolMessage) {
-            data.role = "tool";
-            data.extra.toolCallId = message.tool_call_id;
-        } else {
-            return null;
-        }
-        return data;
-    }
-
-    private sessionDataToMessage(data: SessionData): Message | null {
-        let Cls;
-        switch (data.role) {
-            case "assistant": Cls = AIMessage; break;
-            case "user": Cls = HumanMessage; break;
-            case "tool": Cls = ToolMessage; break;
-            default: return null;
-        }
-        const kwargs: any = {
-            id: data.id,
-            context: data.content
-        }
-        if (data.role === "assistant" && data.extra.toolCalls) kwargs.tool_calls = data.extra.toolCalls;
-        if (data.role === "tool") kwargs.tool_call_id = data.extra.toolCallId;
-        return new Cls(kwargs);
-    }
-
+    // 会话历史相关
     /**
      * 保存增量消息中的消息，以 append 形式写入文件
      */
@@ -367,48 +342,128 @@ export class Agent {
                     cwd: process.cwd(),
                     startedAt: this.sessionStartedAt,
                     updatedAt: this.sessionStartedAt,
-                    messageCount: 0
+                    messageCount: 0,
+                    tokenCount: 0
                 }
                 saveSessionMetaData(this.sessionId, sessionMetaData);
             }
-        
-            const data: SessionData[] = [];
+            
+            // 增量会话列表转会话历史
+            const sessionData: SessionData[] = [];
             for (const message of this.incrementalMessages) {
-                const d = this.messageToSessionData(message);
-                if (d) data.push(d);
+                const data: SessionData = {
+                    id: randomUUID(),
+                    role: "user",
+                    content: message.content,
+                    extra: {},
+                    metadata: {
+                        model: this.modelName,
+                        createdAt: new Date().toISOString()
+                    }
+                }
+                if (message instanceof HumanMessage) {
+                    data.role = "user";
+                } else if (message instanceof AIMessage) {
+                    data.role = "assistant";
+                    if (message.tool_calls && message.tool_calls.length > 0) data.extra.toolCalls = message.tool_calls;
+                } else if (message instanceof ToolMessage) {
+                    data.role = "tool";
+                    data.extra.toolCallId = message.tool_call_id;
+                }
+                sessionData.push(data);
             }
-            saveSession(this.sessionId, data);
+            saveSession(this.sessionId, sessionData);
 
             saveSessionMetaData(this.sessionId, {
                 id: sessionMetaData.id,
                 cwd: sessionMetaData.cwd,
                 startedAt: sessionMetaData.startedAt,
                 updatedAt: new Date().toISOString(),
-                messageCount: this.messages.length
+                messageCount: this.messages.length,
+                tokenCount: sessionMetaData.tokenCount + this.totalTokens
             })
         } catch {}
     }
 
     /**
-     * 将对话历史文件中的消息存入 historyMessage 列表
+     * 会话历史添加到历史会话列表
      */
     private restoreSession(): void {
         try {
             const sessionData = loadSession(this.sessionId);
-            if (sessionData) {
-                for (const data of sessionData) {
-                    const m = this.sessionDataToMessage(data);
-                    if (m) this.historyMessages.push(m);
+            for (const data of sessionData || []) {
+                let content, reasoningContent;
+                for (const c of data.content) {
+                    switch (c.type) {
+                        case "text":
+                            content = c.text;
+                            break;
+                        case "reasoning":
+                            reasoningContent = c.reasoning;
+                            break;
+                    }
                 }
+                this.appendMessage(this.historyMessages, {
+                    id: data.id, 
+                    role: data.role,
+                    content,
+                    reasoningContent,
+                    toolCallId: data.extra.toolCallId,
+                    toolCalls: data.extra.toolCalls
+                });
             }
         } catch {}
     }
 
     /**
-     * 向增量列表中压入消息
+     * 创建消息
+     * @param params 消息参数列表
+     * @returns 创建的消息，参数不合法返回 null
+     */
+    private createMessage(
+        params: {
+            id?: string,
+            role: "assistant" | "user" | "tool",
+            content?: string,
+            reasoningContent?: string,
+            toolCallId?: string,
+            toolCalls?: {
+                id: string,
+                name: string,
+                args: string
+            }[]
+        }
+    ): Message | null {
+        const kwargs: Record<string, any> = { 
+            id: params.id || randomUUID(),
+            contentBlocks: []
+        };
+        switch (params.role) {
+            case "assistant":
+                if (params.content) kwargs.contentBlocks.push({ type: "text", text: params.content });
+                if (params.reasoningContent) kwargs.contentBlocks.push({ type: "reasoning", reasoning: params.reasoningContent });
+                if (params.toolCalls) kwargs.tool_calls = params.toolCalls;
+                return new AIMessage(kwargs);
+            case "user":
+                if (params.content) kwargs.contentBlocks.push({ type: "text", text: params.content });
+                return new HumanMessage(kwargs);
+            case "tool":
+                if (!params.toolCallId) {
+                    ui.printError("Attribute tool_call_id must exist in ToolMessage.");
+                    break;
+                }
+                if (params.content) kwargs.contentBlocks.push({ type: "text", text: params.content });
+                return new ToolMessage({ tool_call_id: params.toolCallId, ...kwargs });
+        }
+        return null;
+    }
+    /**
+     * 创建并向消息列表中压入消息
+     * @param messages 消息列表
      * @param params 消息参数
      */
     private appendMessage(
+        messages: Message[],
         params: {
             id?: string,
             role: "assistant" | "user" | "tool",
@@ -422,30 +477,8 @@ export class Agent {
             }[]
         }
     ): void {
-        const kwargs: Record<string, any> = { 
-            id: params.id || randomUUID(),
-            contentBlocks: []
-        };
-        switch (params.role) {
-            case "assistant":
-                if (params.content) kwargs.contentBlocks.push({ type: "text", text: params.content });
-                if (params.reasoningContent) kwargs.contentBlocks.push({ type: "reasoning", reasoning: params.reasoningContent });
-                if (params.toolCalls) kwargs.tool_calls = params.toolCalls;
-                this.incrementalMessages.push(new AIMessage(kwargs));
-                break;
-            case "user":
-                if (params.content) kwargs.contentBlocks.push({ type: "text", text: params.content });
-                this.incrementalMessages.push(new HumanMessage(kwargs));
-                break;
-            case "tool":
-                if (!params.toolCallId) {
-                    ui.printError("Attribute tool_call_id must exist in ToolMessage.");
-                    return;
-                }
-                if (params.content) kwargs.contentBlocks.push({ type: "text", text: params.content });
-                this.incrementalMessages.push(new ToolMessage({ tool_call_id: params.toolCallId, ...kwargs }));
-                break;
-        }
+        const message = this.createMessage(params);
+        if (message !== null) messages.push(message);
     }
 
     /**
@@ -556,7 +589,7 @@ export class Agent {
         this.abortController = new AbortController();
 
         // start
-        this.appendMessage({ 
+        this.appendMessage(this.incrementalMessages, { 
             role: "user", 
             content: this.needUserContextReminder && this.userContextReminder 
                 ? `${this.userContextReminder}\n\n${prompt}`
@@ -583,9 +616,10 @@ export class Agent {
                 this.totalCacheHitInputTokens += response.usage.cacheHitInputTokens;
                 this.totalCacheMissInputTokens += response.usage.totalTokens - response.usage.cacheHitInputTokens;
                 this.lastInputTokens = response.usage.totalTokens;
+                this.totalTokens += response.usage.totalTokens;
             }
             // 添加当前模型回复
-            this.appendMessage({ 
+            this.appendMessage(this.incrementalMessages, { 
                 id: response.id, 
                 role: "assistant", 
                 content: response.content,
@@ -600,7 +634,8 @@ export class Agent {
                         this.totalInputTokens,
                         this.totalOutputTokens,
                         this.totalCacheHitInputTokens,
-                        this.totalCacheMissInputTokens
+                        this.totalCacheMissInputTokens,
+                        this.totalTokens
                     );
                 }
                 break;
@@ -609,11 +644,11 @@ export class Agent {
             this.currentTurns++;
             const budget = this.checkBudget();
             if (budget.exceeded) {
-                ui.printInfo(`Budget exceeded: ${budget.reason}`);
+                ui.printInfo(`Budget exceeded (${budget.reason}).`);
                 for (const toolCall of toolCalls) {
-                    this.appendMessage({
+                    this.appendMessage(this.incrementalMessages, {
                         role: "tool",
-                        content: `Tool call not executed: ${budget.reason}`,
+                        content: `Tool call not executed (${budget.reason}).`,
                         toolCallId: toolCall.id,
                     });
                 }
@@ -623,21 +658,20 @@ export class Agent {
             const checkedToolCalls: (ToolCall & { allowed: boolean, result?: string })[] = [];
             for (const tc of toolCalls) {
                 if (this.abortController.signal.aborted) break;
-                const toolName = tc.name;
                 let input: Record<string, any>;
                 try {
                     input = JSON.parse(tc.args);
                 } catch {
                     input = {};
                 }
-                ui.printToolCall(toolName, input);
+                ui.printToolCall(tc.name, input);
                 // 权限检查
                 const permission = this.permissionMode === "auto"
-                    ? await this.classifyToolCall(toolName, input)
-                    : checkPermission(toolName, input, this.permissionMode, this.planFilePath || undefined);
+                    ? await this.classifyToolCall(tc.name, input)
+                    : checkPermission(tc.name, input, this.permissionMode, this.planFilePath || undefined);
                 if (permission.action === "deny") {
                     ui.printInfo(`Denied: ${permission.message}`);
-                    checkedToolCalls.push({ id: tc.id, toolName: tc.name, input, allowed: false, result: `Action denied: ${permission.message}` });
+                    checkedToolCalls.push({ id: tc.id, toolName: tc.name, input, allowed: false, result: `Action denied (${permission.message}).` });
                     continue;
                 }
                 if (permission.action === "confirm" && permission.message) {
@@ -683,12 +717,12 @@ export class Agent {
                     for (const { tc, tr } of results) {
                         const result = processToolResult(tc.toolName, tc.input, tr, this.loadedNestedClaudeMd);
                         ui.printToolResult(tc.toolName, result);
-                        this.appendMessage({ id: tc.id, role: "tool", content: result, toolCallId: tc.id });
+                        this.appendMessage(this.incrementalMessages, { id: tc.id, role: "tool", content: result, toolCallId: tc.id });
                     }
                 } else {  // 串行执行工具
                     for (const tc of batch.toolCalls) {
                         if (!tc.allowed) {
-                            this.appendMessage({ id: tc.id, role: "tool", content: tc.result, toolCallId: tc.id });
+                            this.appendMessage(this.incrementalMessages, { id: tc.id, role: "tool", content: tc.result, toolCallId: tc.id });
                             continue;
                         }
                         let result = await this.executeToolCall(tc.toolName, tc.input);
@@ -697,7 +731,7 @@ export class Agent {
                         // /plan mode 下如果执行了 clear-and-execute，按需添加 userContextReminder
                         if (this.contextCleared) {
                             this.contextCleared = false;
-                            this.appendMessage({ 
+                            this.appendMessage(this.incrementalMessages, { 
                                 role: "user", 
                                 content: this.needUserContextReminder && this.userContextReminder 
                                     ? `${this.userContextReminder}\n\n${prompt}`
@@ -706,7 +740,7 @@ export class Agent {
                             contextBreaked = true;
                             break;
                         }
-                        this.appendMessage({ id: tc.id, role: "tool", content: result, toolCallId: tc.id });
+                        this.appendMessage(this.incrementalMessages, { id: tc.id, role: "tool", content: result, toolCallId: tc.id });
                     }
                 }
             }
@@ -791,12 +825,12 @@ export class Agent {
         if (toolName === "skill") return this.executeSkillTool(input);
         if (toolName === "schedule_wakeup") {
             // 只有 /loop 模式下才有该工具
-            if (!this.scheduleWakeUpEnabled) return "schedule_wakeup is only available during /loop dynamic mode.";
+            if (!this.scheduleWakeUpEnabled) return "Tool schedule_wakeup is only available during /loop dynamic mode.";
             return this.executeScheduleWakeup(input);
         }
         // MCP
         if (this.mcpManager.isMcpTool(toolName)) return this.mcpManager.callTool(toolName, input);
-        return executeTool(toolName, input, this.readFileState);
+        return await executeTool(toolName, input, this.readFileState);
     }
 
     togglePlanMode(): string { return "" }
